@@ -368,7 +368,13 @@ public class DateTime
     public void saveState(Bundle outState) {
         if (mExplicitNull) outState.putString(ControlHelper.getSavedStateKey(mFieldName), null);
         else outState.putLong(ControlHelper.getSavedStateKey(mFieldName), mCalendar.getTimeInMillis());
-        if (datePickerDialog != null)
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        if (datePickerDialog != null) {
             datePickerDialog.dismiss();
+        }
+        super.onDetachedFromWindow();
     }
 }
