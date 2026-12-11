@@ -6,6 +6,12 @@ last_verified: 2026-11-02
 
 # maplibui — GIS UI, layer fill и мобильные проекты
 
+## NextGIS ID sign-in
+
+The shared sign-in screen labels the first field Login (Логин in Russian). In both
+orientations it uses a text keyboard without automatic capitalization or suggestions.
+Username autofill and sign-in with an email address remain available.
+
 ## Script notices with normal font and scrolling — 17.11.2026
 
 Only `ProjectScriptFormController` messages use `ScriptNoticeDialogs`; global
