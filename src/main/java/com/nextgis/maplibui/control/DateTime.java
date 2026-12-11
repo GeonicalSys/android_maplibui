@@ -294,8 +294,14 @@ public class DateTime
     public void saveState(Bundle outState) {
         if (mValue == null) outState.putString(ControlHelper.getSavedStateKey(mFieldName), null);
         else outState.putLong(ControlHelper.getSavedStateKey(mFieldName), mValue);
-        if (datePickerDialog != null)
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        if (datePickerDialog != null) {
             datePickerDialog.dismiss();
+        }
+        super.onDetachedFromWindow();
     }
 
 
