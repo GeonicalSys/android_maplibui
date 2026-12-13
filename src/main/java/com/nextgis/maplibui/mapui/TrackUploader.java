@@ -46,6 +46,7 @@ public final class TrackUploader {
     }
 
     public static boolean upload(Context context) throws Exception {
+        com.nextgis.maplib.util.FieldTrace.event("track.upload");
         SharedPreferences preferences = PreferenceManager.getDefaultSharedPreferences(context);
         synchronized (DELIVERY_LOCK) {
             if (Thread.currentThread().isInterrupted()) return false;
@@ -97,6 +98,7 @@ public final class TrackUploader {
                 int acknowledged = database.update(TrackLayer.TABLE_TRACKPOINTS, values, "rowid IN (" + MapUtil.makePlaceholders(rows.size()) + ") AND "
                         + TrackLayer.FIELD_SENT + " = 0", rows.toArray(new String[0]));
                 store.changed();
+                com.nextgis.maplib.util.FieldTrace.event("track.confirmed","rows",rows.size(),"confirmed",acknowledged);
                 if (acknowledged != rows.size()) return false;
             }
             return !TrackSendSettings.isEnabled(preferences);

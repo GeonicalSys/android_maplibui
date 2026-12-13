@@ -194,6 +194,12 @@ public final class LayerUtil {
         intent.putExtra(KEY_LAYER_ID, layer.getId());
         intent.putExtra(KEY_FEATURE_ID, featureId);
         intent.putExtra(KEY_GEOMETRY_CHANGED, isGeometryChanged);
+        if (com.nextgis.maplib.util.FieldTrace.active()) {
+            long op = com.nextgis.maplib.util.FieldTrace.handoff(layer.getId(),featureId<0);
+            intent.putExtra("diagnostics.form", op);
+            com.nextgis.maplib.util.FieldTrace.event("form.launch","op",op,"layer",layer.getId(),"changed",isGeometryChanged,"new",featureId<0);
+            com.nextgis.maplib.util.FieldTrace.point("form.outgoing",geometry,op,3857);
+        }
         if (null != geometry)
             intent.putExtra(KEY_GEOMETRY, geometry);
         if (applyFormDraft) {

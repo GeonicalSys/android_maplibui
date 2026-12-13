@@ -187,6 +187,7 @@ public class ModifyAttributesActivity
     private volatile boolean mFormSaving;
     private long mLastCheckpointWarning;
     private String mFormOperationId = java.util.UUID.randomUUID().toString();
+    private long diagnosticOp;
     private boolean mFormClearFailed;
     private String mScriptReferencePin;
     private com.nextgis.maplibui.util.ProjectScriptFormController mProjectScripts;
@@ -418,6 +419,9 @@ public class ModifyAttributesActivity
                 mIsViewOnly = extras.getBoolean(KEY_VIEW_ONLY, false);
                 mIsGeometryChanged = extras.getBoolean(KEY_GEOMETRY_CHANGED, true);
                 mGeometry = (GeoGeometry) extras.getSerializable(KEY_GEOMETRY);
+                diagnosticOp = extras.getLong("diagnostics.form",0);
+                com.nextgis.maplib.util.FieldTrace.event("form.open","op",diagnosticOp,"changed",mIsGeometryChanged,"restore",savedState!=null);
+                com.nextgis.maplib.util.FieldTrace.point("form.incoming",mGeometry,diagnosticOp,GeoConstants.CRS_WEB_MERCATOR);
 
                 Bundle controlsState = savedState;
                 if (controlsState == null && mFeatureId == NOT_FOUND && !mIsViewOnly)
@@ -436,6 +440,8 @@ public class ModifyAttributesActivity
                             if (fromDraft != null) {
                                 mGeometry = fromDraft;
                                 mIsGeometryChanged = draft.geometryChanged;
+                                com.nextgis.maplib.util.FieldTrace.event("form.draft_applied","op",diagnosticOp,"changed",mIsGeometryChanged);
+                                com.nextgis.maplib.util.FieldTrace.point("form.draft",mGeometry,diagnosticOp,GeoConstants.CRS_WEB_MERCATOR);
                             }
                         }
                     } else {
@@ -898,6 +904,7 @@ public class ModifyAttributesActivity
 
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        com.nextgis.maplib.util.FieldTrace.event("form.activity_result","op",diagnosticOp,"request",requestCode,"result",resultCode);
         super.onActivityResult(requestCode, resultCode, data);
 
         String read = Manifest.permission.WRITE_EXTERNAL_STORAGE;
@@ -1021,10 +1028,21 @@ public class ModifyAttributesActivity
                 com.nextgis.maplib.util.DatabaseContext.getDatabaseForLayer(mLayer, false),
                 mLayer.getPath().getName(), mFormOperationId);
         if (recoveredSave != NOT_FOUND) mFeatureId = recoveredSave;
-        if (mProjectScripts != null && !mProjectScripts.beforeSave(values, mFeatureId)) return false;
-        if (!onMain(() -> validateFormValues(values))) return false;
-        if (!validateRequiredFields(values)) return false;
+        com.nextgis.maplib.util.FieldTrace.event("form.validate","op",diagnosticOp,"fields",values.size(),"recovered",recoveredSave!=NOT_FOUND);
+        if (mProjectScripts != null && !mProjectScripts.beforeSave(values, mFeatureId)) {
+            com.nextgis.maplib.util.FieldTrace.event("form.rejected","op",diagnosticOp,"gate","script");
+            return false;
+        }
+        if (!onMain(() -> validateFormValues(values))) {
+            com.nextgis.maplib.util.FieldTrace.event("form.rejected","op",diagnosticOp,"gate","validation");
+            return false;
+        }
+        if (!validateRequiredFields(values)) {
+            com.nextgis.maplib.util.FieldTrace.event("form.rejected","op",diagnosticOp,"gate","required");
+            return false;
+        }
         GeoGeometry geoGeometry = onMain(() -> putGeometry(values));
+        com.nextgis.maplib.util.FieldTrace.point("form.to_database",geoGeometry,diagnosticOp,GeoConstants.CRS_WEB_MERCATOR);
         IGISApplication app = (IGISApplication) getApplication();
 
         if (null == app) {
@@ -1067,15 +1085,33 @@ public class ModifyAttributesActivity
             });
         } catch (RuntimeException error) {
             logFeatureSaveException("feature/hold commit failed", uri, values, geoGeometry, error);
+            com.nextgis.maplib.util.FieldTrace.event("error.form_commit","op",diagnosticOp,"type",error.getClass().getSimpleName());
             showDbError(wasNewFeature ? R.string.error_db_insert : R.string.error_db_update);
             return false;
         }
 
+        if (com.nextgis.maplib.util.FieldTrace.active()) {
+            com.nextgis.maplib.util.FieldTrace.event("form.committed","op",diagnosticOp,"new",wasNewFeature,
+                    "layer",mLayer.getId(),"row",mFeatureId);
+            if (geoGeometry instanceof GeoPoint || geoGeometry instanceof GeoMultiPoint) {
+                com.nextgis.maplib.util.FieldTrace.watch(mLayer,mFeatureId,diagnosticOp);
+                try {
+                    GeoGeometry saved = mLayer.getGeometryForId(mFeatureId, saveDb);
+                    com.nextgis.maplib.util.FieldTrace.point("form.readback",saved,diagnosticOp,GeoConstants.CRS_WEB_MERCATOR);
+                    if (saved instanceof GeoPoint && geoGeometry instanceof GeoPoint) {
+                        GeoPoint a=(GeoPoint)geoGeometry,b=(GeoPoint)saved;
+                        double delta=Math.hypot(a.getX()-b.getX(),a.getY()-b.getY());
+                        com.nextgis.maplib.util.FieldTrace.event(delta>0.01?"warning.point_changed":"form.point_verified","op",diagnosticOp,"delta",delta);
+                    } else if (saved == null) com.nextgis.maplib.util.FieldTrace.event("warning.readback_missing","op",diagnosticOp);
+                } catch (Exception unavailable) { com.nextgis.maplib.util.FieldTrace.event("warning.readback_failed","op",diagnosticOp); }
+            }
+        }
         // Checkpoint the assigned id before copying attachments; a failed copy keeps this form open.
         if (!onMain(() -> checkpointFormDraft(true))) return false;
         for (Map.Entry<String, IControl> field : mFields.entrySet()) {
             if (field.getValue() instanceof PhotoGallery
                     && putAttaches((PhotoGallery) field.getValue(), overlayData, overlaySettings) < 0) {
+                com.nextgis.maplib.util.FieldTrace.event("error.form_attachment","op",diagnosticOp);
                 showShortToast(R.string.error_form_attachments);
                 return false;
             }
@@ -1098,6 +1134,7 @@ public class ModifyAttributesActivity
         data.putExtra(ConstantsUI.KEY_FEATURE_ID, mFeatureId);
         data.putExtra(ConstantsUI.KEY_LAYER_ID, mLayer.getId());
         data.putExtra(ConstantsUI.KEY_WAS_NEW_FEATURE, wasNewFeature);
+        com.nextgis.maplib.util.FieldTrace.event("form.complete","op",diagnosticOp);
         if (geoGeometry != null && geoGeometry instanceof GeoPoint)
             data.putExtra(KEY_ADDED_POINT, new double[]{ ((GeoPoint)geoGeometry).getX(), ((GeoPoint)geoGeometry).getY() });
         HyperLog.v(Constants.TAG, "FormSave result ready layer=" + mLayer.getId()
@@ -1426,6 +1463,15 @@ public class ModifyAttributesActivity
 
     protected GeoGeometry putGeometry(ContentValues values)
     {
+        com.nextgis.maplib.util.FieldTrace.event("form.geometry_choice","op",diagnosticOp,"supplied",mGeometry!=null,"changed",mIsGeometryChanged,
+                "new",mFeatureId==NOT_FOUND,"location",mLocation!=null,
+                "branch",mGeometry!=null && mIsGeometryChanged?"supplied":mFeatureId!=NOT_FOUND?"unchanged":
+                        mLocation==null?"missing_location":mGeometry==null?"gps_missing_geometry":"gps_change_flag_reset");
+        if (com.nextgis.maplib.util.FieldTrace.active() && mLocation!=null && mFeatureId==NOT_FOUND
+                && (mLayer.getGeometryType()==GeoConstants.GTPoint || mLayer.getGeometryType()==GeoConstants.GTMultiPoint))
+            com.nextgis.maplib.util.FieldTrace.event("form.device","op",diagnosticOp,"lon",mLocation.getLongitude(),
+                "lat",mLocation.getLatitude(),"accuracy",mLocation.getAccuracy(),
+                "ageMs",android.os.SystemClock.elapsedRealtime()-mLocation.getElapsedRealtimeNanos()/1000000);
         GeoGeometry geometry = null;
 
         if (null != mGeometry && mIsGeometryChanged) {

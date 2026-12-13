@@ -239,7 +239,10 @@ public abstract class GISApplication extends Application
         instance = this;
 
 
-        com.nextgis.maplib.util.LocalLogInitializer.initialize(this);
+        try (MapRuntimeDiagnostics.StartupStep ignored =
+                     MapRuntimeDiagnostics.startupStep(MapRuntimeDiagnostics.StartupPhase.LOCAL_LOG)) {
+            com.nextgis.maplib.util.LocalLogInitializer.initialize(this);
+        }
 
         if (!(Thread.getDefaultUncaughtExceptionHandler() instanceof HyperLogCrashHandler)) {
             Thread.setDefaultUncaughtExceptionHandler(
@@ -1085,7 +1088,11 @@ public abstract class GISApplication extends Application
                 return;
             }
             setLayerFillBatchDeferringHeavyMapReload(true);
-            LayerFillService.startFillBatch(this, intents);
+            if (!LayerFillService.startFillBatch(this, intents)) {
+                setLayerFillBatchDeferringHeavyMapReload(false);
+                com.nextgis.maplib.util.SyncWorkspaceSession.markFailed();
+                return;
+            }
             Activity fillHost = LayerFillProgressDialogFragment.getProgressHostActivity();
             LayerFillProgressDialogFragment.startBatchFillProgress(fillHost);
             HyperLog.v(Constants.TAG, "Collector composition sync: scheduled add fill batch count="
@@ -1467,10 +1474,10 @@ public abstract class GISApplication extends Application
                     visible,
                     restoreIndex);
             setLayerFillBatchDeferringHeavyMapReload(true);
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                ContextCompat.startForegroundService(this, intent);
-            } else {
-                startService(intent);
+            if (!LayerFillService.startFillIntent(this, intent)) {
+                setLayerFillBatchDeferringHeavyMapReload(false);
+                com.nextgis.maplib.util.SyncWorkspaceSession.markFailed();
+                return;
             }
             Activity fillHost = LayerFillProgressDialogFragment.getProgressHostActivity();
             LayerFillProgressDialogFragment.startBatchFillProgress(fillHost);
@@ -1801,9 +1808,8 @@ public abstract class GISApplication extends Application
             mCollectorEditables = Arrays.copyOf(snapshot.editables, snapshot.editables.length);
             mCollectorFullProjectRemoteIds = Arrays.copyOf(
                     snapshot.fullProjectRemoteIds, snapshot.fullProjectRemoteIds.length);
-            mCollectorRepairPassesRemaining = snapshot.repairPassesRemaining == 0
-                    && com.nextgis.maplib.util.SyncWorkspaceSession.current() != null
-                    ? COLLECTOR_MAX_REPAIR_PASSES : snapshot.repairPassesRemaining;
+            mCollectorRepairPassesRemaining = CollectorImportJournal.restoredBudget(
+                    snapshot.repairPassesRemaining, com.nextgis.maplib.util.SyncWorkspaceSession.current() != null);
             mCollectorOutcomes.clear();
         }
         mLayerFillDeferHeavyMapReload = true;
@@ -2059,7 +2065,11 @@ public abstract class GISApplication extends Application
                 if (defer) {
                     batchIntent.putExtra(LayerFillService.KEY_DEFER_MAP_RELOAD_UNTIL_QUEUE_EMPTY, true);
                 }
-                LayerFillService.startFillIntent(this, batchIntent);
+                if (!LayerFillService.startFillIntent(this, batchIntent)) {
+                    setLayerFillBatchDeferringHeavyMapReload(false);
+                    com.nextgis.maplib.util.SyncWorkspaceSession.markFailed();
+                    return;
+                }
             }
         }
         HyperLog.w(Constants.TAG, "Standalone fill incomplete: re-queued " + repairCount
@@ -2205,9 +2215,9 @@ public abstract class GISApplication extends Application
         synchronized (mCollectorImportLock) {
             if (mCollectorRepairPassesRemaining <= 0) {
                 abandon = true;
-                if (com.nextgis.maplib.util.SyncWorkspaceSession.current() != null) {
-                    com.nextgis.maplib.util.SyncWorkspaceSession.markFailed();
-                } else clearCollectorImportFieldsLocked();
+                // A network outage is not a user cancellation. Even outside a scheduled sync
+                // (in particular on cold start) keep the exact journal for this workspace.
+                com.nextgis.maplib.util.SyncWorkspaceSession.markFailed();
             } else {
                 abandon = false;
                 mCollectorRepairPassesRemaining--;
@@ -2222,10 +2232,11 @@ public abstract class GISApplication extends Application
             }
         }
         if (abandon) {
-            HyperLog.w(Constants.TAG, "Collector import: still incomplete after "
-                    + COLLECTOR_MAX_REPAIR_PASSES + " repair wave(s), giving up: "
-                    + TextUtils.join(", ", repaired));
-            Toast.makeText(this, R.string.collector_import_repair_gave_up, Toast.LENGTH_LONG).show();
+            HyperLog.w(Constants.TAG, "Collector import deferred until the next project sync, pending="
+                    + brokenIndices.size());
+            if (!isLayerFillServiceBusy()) setLayerFillBatchDeferringHeavyMapReload(false);
+            if (com.nextgis.maplib.util.SyncWorkspaceSession.current() == null)
+                Toast.makeText(this, R.string.collector_import_repair_gave_up, Toast.LENGTH_LONG).show();
             return;
         }
         if (!repairJournalSaved) {
@@ -2294,7 +2305,11 @@ public abstract class GISApplication extends Application
                 batchIntent.setAction(LayerFillService.ACTION_ADD_REPAIR_BATCH);
                 batchIntent.putExtra(LayerFillService.KEY_DEFER_MAP_RELOAD_UNTIL_QUEUE_EMPTY, true);
                 batchIntent.putParcelableArrayListExtra(LayerFillService.KEY_REPAIR_BATCH_EXTRAS, repairBundles);
-                LayerFillService.startFillIntent(this, batchIntent);
+                if (!LayerFillService.startFillIntent(this, batchIntent)) {
+                    setLayerFillBatchDeferringHeavyMapReload(false);
+                    com.nextgis.maplib.util.SyncWorkspaceSession.markFailed();
+                    return;
+                }
             }
         }
         HyperLog.w(Constants.TAG, "Collector import incomplete: re-queued " + repairCount

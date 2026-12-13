@@ -153,6 +153,14 @@ public final class LocalChangesRepository {
         else if(receipt!=null&&UploadOperationJournal.LOCAL_MISSING.equals(receipt.state)
                 ||!operation.endsWith("delete")&&!featureExists(db,layer,feature)) {state=State.MISSING;action=Action.RECOVERY;reason="local_row_missing";}
         else if(receipt!=null&&UploadOperationJournal.READ_FAILED.equals(receipt.state)) {state=State.READ_ERROR;reason=receipt.reason;}
+        else if(LegacyUploadStore.contains(db,layer.table,identity)) {
+            state=State.QUEUED;action=Action.SEND;
+            if(receipt==null) reason="upgrade_waiting";
+            else if(receipt.remoteId>=0) reason="upgrade_local_finish";
+            else if(receipt.reason.startsWith("http_") || receipt.reason.startsWith("upgrade_"))
+                reason=receipt.reason;
+            else reason="upgrade_waiting";
+        }
         else if(receipt!=null&&receipt.needsReconciliation()) {
             state=State.REVIEW;action=receipt.remoteId>=0?Action.FINISH:Action.REVIEW;reason=receipt.reason;
         } else if(receipt!=null&&UploadOperationJournal.CONFIRMED.equals(receipt.state)) {state=State.REVIEW;action=Action.RECOVERY;reason="inconsistent_acknowledgement";}
@@ -164,6 +172,7 @@ public final class LocalChangesRepository {
     private static Row history(String uid,LayerInfo layer,UploadOperationJournal.Entry receipt) {
         State state=State.LOCAL;Action action=Action.NONE;String reason="retired_operation";
         if(UploadOperationJournal.CONFIRMED.equals(receipt.state)) {state=State.CONFIRMED;reason="server_confirmed";}
+        else if(UploadOperationJournal.PRESERVED.equals(receipt.state)) reason=receipt.reason;
         else if(receipt.needsReconciliation()||UploadOperationJournal.LOCAL_MISSING.equals(receipt.state)||UploadOperationJournal.READ_FAILED.equals(receipt.state)) {
             state=State.REVIEW;action=Action.RECOVERY;reason="unbound_operation";
         }

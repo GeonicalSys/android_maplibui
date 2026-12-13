@@ -149,6 +149,7 @@ public final class ProjectArchiveManager {
     }
 
     public static File create(Context context,MapContentProviderHelper map,CollectorProjectRegistry.ProjectInfo project) throws Exception {
+        com.nextgis.maplib.util.FieldTrace.event("project.archive");
         return create(context,map,project,DISK);
     }
     static File create(Context context,MapContentProviderHelper map,CollectorProjectRegistry.ProjectInfo project,Budget budget) throws Exception {
@@ -213,6 +214,7 @@ public final class ProjectArchiveManager {
 
     /** Verify every byte before creating a recovery workspace or changing its registry. */
     public static JSONObject verify(File archive,String expectedUid,int databaseVersion,long freeBytes) throws Exception {
+        com.nextgis.maplib.util.FieldTrace.event("project.verify","dbVersion",databaseVersion,"free",freeBytes);
         try(ZipFile zip=new ZipFile(archive)) {
             ZipEntry header=zip.getEntry(MANIFEST);if(header==null||header.getSize()>MAX_MANIFEST)throw new IOException("Archive manifest is missing");
             JSONObject manifest;

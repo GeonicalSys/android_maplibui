@@ -96,10 +96,11 @@
     <string name="lisa_catalog_load">Загрузить</string>
     <string name="lisa_catalog_need_account">Добавьте учётную запись Веб ГИС и снова нажмите «Загрузить проект».</string>
     <string name="lisa_catalog_connect_failed">Не удалось войти в Веб ГИС.</string>
-    <string name="lisa_catalog_not_found">Каталог Лисы не найден. Проверьте, что у корневой группы задан ключ lisa.</string>
-    <string name="lisa_catalog_no_projects">В каталоге Лисы нет мобильных проектов.</string>
+    <string name="lisa_catalog_not_found">Не удалось получить полный список мобильных проектов. Повторите попытку.</string>
+    <string name="lisa_catalog_no_projects">У этой учётной записи нет доступных мобильных проектов.</string>
     <string name="collector_import_repair_queued">Повторная загрузка неполных слоёв мобильного проекта: %d</string>
-    <string name="collector_import_repair_gave_up">Часть слоёв мобильного проекта так и не загрузилась после 3 попыток. Список — в HyperLog.</string>
+    <string name="collector_import_repair_gave_up">Часть слоёв не загрузилась. Приложение повторит загрузку при следующей синхронизации.</string>
+    <string name="layer_fill_android_deferred">Android приостановил загрузку. Откройте приложение и повторите попытку позже.</string>
     <string name="layer_not_editable_in_collector">Слой только для просмотра в мобильном проекте</string>
     <string name="credentials_opt">Имя/пароль (опционально)</string>
     <string name="layer_type_optional">Тип тайлового слоя (опционально)</string>

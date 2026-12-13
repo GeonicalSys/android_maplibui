@@ -4,16 +4,15 @@ import android.accounts.AccountManager;
 import android.app.Activity;
 import android.app.ProgressDialog;
 import android.content.Intent;
-import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.Button;
 import android.widget.CheckedTextView;
-import android.widget.LinearLayout;
-import android.widget.ScrollView;
 import android.widget.Toast;
 
 import androidx.appcompat.app.AlertDialog;
+import androidx.lifecycle.DefaultLifecycleObserver;
+import androidx.lifecycle.LifecycleOwner;
 
 import com.hypertrack.hyperlog.HyperLog;
 import com.nextgis.maplib.datasource.ngw.CollectorResource;
@@ -37,7 +36,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * Loads Collector projects that live under the Web GIS resource with keyname {@code lisa}.
+ * Loads projects visible to the selected Web GIS connection, independent of their folder.
  */
 public final class LoadLisaCollectorProject {
     private static final ExecutorService EXECUTOR = Executors.newSingleThreadExecutor();
@@ -45,8 +44,45 @@ public final class LoadLisaCollectorProject {
     private LoadLisaCollectorProject() {
     }
 
+    private static boolean live(Activity host) {
+        return host != null && !host.isFinishing() && !host.isDestroyed();
+    }
+
+    /** A network reply can arrive after Android has already removed the dialog's decor. */
+    static boolean finishProgress(Activity host, ProgressDialog progress) {
+        if (host == null || host.isDestroyed() || progress == null || !progress.isShowing()
+                || progress.getWindow() == null) return false;
+        View decor = progress.getWindow().getDecorView();
+        // A fast cached response may precede the first layout. WindowManager already owns
+        // the parent in that interval even though isAttachedToWindow() is still false.
+        if (decor.getParent() == null && !decor.isAttachedToWindow()) return false;
+        try {
+            progress.dismiss();
+        } catch (IllegalArgumentException detached) {
+            if (decor.getParent() != null && live(host)) throw detached;
+            return false;
+        }
+        return live(host);
+    }
+
+    private static ProgressDialog startProgress(NGActivity activity) {
+        if (!live(activity)) return null;
+        ProgressDialog progress = ProgressDialog.show(activity,
+                activity.getString(R.string.lisa_catalog_load_project),
+                activity.getString(R.string.waiting), true, false);
+        DefaultLifecycleObserver observer = new DefaultLifecycleObserver() {
+            @Override public void onDestroy(LifecycleOwner owner) {
+                owner.getLifecycle().removeObserver(this);
+                finishProgress(activity, progress);
+            }
+        };
+        progress.setOnDismissListener(dialog -> activity.getLifecycle().removeObserver(observer));
+        activity.getLifecycle().addObserver(observer);
+        return progress;
+    }
+
     public static void start(NGActivity activity) {
-        if (activity == null) {
+        if (!live(activity)) {
             return;
         }
         AccountManager accountManager = AccountManager.get(activity);
@@ -84,21 +120,14 @@ public final class LoadLisaCollectorProject {
     }
 
     private static void loadFromConnection(NGActivity activity, Connection connection) {
-        ProgressDialog progress = ProgressDialog.show(
-                activity,
-                activity.getString(R.string.lisa_catalog_load_project),
-                activity.getString(R.string.waiting),
-                true,
-                false);
+        ProgressDialog progress = startProgress(activity);
+        if (progress == null) return;
         EXECUTOR.execute(() -> {
-            boolean connected = connection.connect(false);
-            LisaCatalog.Ref catalog = connected ? LisaCatalogLookup.findCatalog(connection) : null;
-            List<LisaCatalog.Ref> projects = catalog == null
-                    ? LisaCatalog.emptyRefList()
-                    : LisaCatalogLookup.listCollectorProjects(connection, catalog.remoteId);
+            boolean connected = connection != null && connection.connect(false);
+            List<LisaCatalog.Ref> projects = connected
+                    ? LisaCatalogLookup.listAccessibleProjects(connection) : null;
             activity.runOnUiThread(() -> {
-                progress.dismiss();
-                if (activity.isFinishing()) {
+                if (!finishProgress(activity, progress)) {
                     return;
                 }
                 if (!connected) {
@@ -106,7 +135,7 @@ public final class LoadLisaCollectorProject {
                             .show();
                     return;
                 }
-                if (catalog == null) {
+                if (projects == null) {
                     Toast.makeText(activity, R.string.lisa_catalog_not_found, Toast.LENGTH_LONG)
                             .show();
                     return;
@@ -125,57 +154,40 @@ public final class LoadLisaCollectorProject {
             NGActivity activity,
             Connection connection,
             List<LisaCatalog.Ref> projects) {
+        if (!live(activity)) return;
         float density = activity.getResources().getDisplayMetrics().density;
-        LinearLayout container = new LinearLayout(activity);
-        container.setOrientation(LinearLayout.VERTICAL);
-        container.setPadding(dp(density, 16), dp(density, 8), dp(density, 16), dp(density, 8));
-
         String[] names = LisaCatalog.displayNames(projects);
-        CheckedTextView[] rows = new CheckedTextView[projects.size()];
         final int[] selected = {-1};
-
-        AlertDialog dialog = com.nextgis.maplibui.util.FittedDialogs.compatBuilder(activity)
+        // Keep long, multi-page catalogues scrollable without constructing every row on Main.
+        android.widget.BaseAdapter rows = new android.widget.BaseAdapter() {
+            @Override public int getCount() { return names.length; }
+            @Override public LisaCatalog.Ref getItem(int index) { return projects.get(index); }
+            @Override public long getItemId(int index) { return getItem(index).remoteId; }
+            @Override public boolean hasStableIds() { return true; }
+            @Override public View getView(int index, View recycled, android.view.ViewGroup parent) {
+                CheckedTextView row = recycled instanceof CheckedTextView
+                        ? (CheckedTextView) recycled : new CheckedTextView(activity);
+                row.setText(names[index]);
+                row.setTextSize(18f);
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                row.setMinHeight(dp(density,60));
+                row.setPadding(dp(density,18),dp(density,10),dp(density,18),dp(density,10));
+                row.setCheckMarkDrawable(android.R.drawable.btn_radio);
+                row.setChecked(index == selected[0]);
+                return row;
+            }
+        };
+        AlertDialog dialog = FittedDialogs.compatBuilder(activity)
                 .setTitle(R.string.lisa_catalog_load_project)
-                .setView(wrapScroll(activity, container))
+                .setSingleChoiceItems(rows, -1, (window, index) -> {
+                    if (!live(activity) || index < 0 || index >= projects.size()) return;
+                    selected[0] = index;
+                    Button load = ((AlertDialog) window).getButton(AlertDialog.BUTTON_POSITIVE);
+                    if (load != null) load.setEnabled(true);
+                })
                 .setPositiveButton(R.string.lisa_catalog_load, null)
                 .setNegativeButton(R.string.cancel, null)
                 .create();
-
-        TypedValue selectable = new TypedValue();
-        activity.getTheme().resolveAttribute(android.R.attr.selectableItemBackground, selectable, true);
-        for (int i = 0; i < projects.size(); i++) {
-            final int index = i;
-            CheckedTextView row = new CheckedTextView(activity);
-            row.setText(names[i]);
-            row.setTextSize(18f);
-            row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setMinHeight(dp(density, 60));
-            row.setPadding(dp(density, 18), 0, dp(density, 18), 0);
-            row.setCheckMarkDrawable(android.R.drawable.btn_radio);
-            row.setBackgroundResource(selectable.resourceId);
-            row.setOnClickListener(v -> {
-                if (selected[0] >= 0 && selected[0] < rows.length) {
-                    rows[selected[0]].setChecked(false);
-                }
-                selected[0] = index;
-                row.setChecked(true);
-                Button load = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
-                if (load != null) {
-                    load.setEnabled(true);
-                }
-            });
-            rows[i] = row;
-            container.addView(row, new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT));
-            if (i < projects.size() - 1) {
-                View divider = new View(activity);
-                divider.setBackgroundColor(0x33000000);
-                container.addView(divider, new LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT,
-                        Math.max(1, dp(density, 1))));
-            }
-        }
 
         dialog.setOnShowListener(shown -> {
             Button load = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
@@ -194,26 +206,6 @@ public final class LoadLisaCollectorProject {
         dialog.show();
     }
 
-    private static ScrollView wrapScroll(NGActivity activity, LinearLayout container) {
-        ScrollView scroll = new ScrollView(activity) {
-            @Override
-            protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
-                int maxHeight = Math.round(getResources().getDisplayMetrics().heightPixels * 0.55f);
-                int size = MeasureSpec.getSize(heightMeasureSpec);
-                int mode = MeasureSpec.getMode(heightMeasureSpec);
-                if (mode == MeasureSpec.UNSPECIFIED || size > maxHeight) {
-                    heightMeasureSpec = MeasureSpec.makeMeasureSpec(maxHeight, MeasureSpec.AT_MOST);
-                }
-                super.onMeasure(widthMeasureSpec, heightMeasureSpec);
-            }
-        };
-        scroll.setFillViewport(false);
-        scroll.addView(container, new ScrollView.LayoutParams(
-                ScrollView.LayoutParams.MATCH_PARENT,
-                ScrollView.LayoutParams.WRAP_CONTENT));
-        return scroll;
-    }
-
     private static int dp(float density, int value) {
         return Math.round(value * density);
     }
@@ -222,18 +214,13 @@ public final class LoadLisaCollectorProject {
             NGActivity activity,
             Connection connection,
             LisaCatalog.Ref project) {
-        ProgressDialog progress = ProgressDialog.show(
-                activity,
-                activity.getString(R.string.lisa_catalog_load_project),
-                activity.getString(R.string.waiting),
-                true,
-                false);
+        ProgressDialog progress = startProgress(activity);
+        if (progress == null) return;
         EXECUTOR.execute(() -> {
             CollectorResource collector = LisaCatalogLookup.loadCollector(
                     connection, project.remoteId);
             activity.runOnUiThread(() -> {
-                progress.dismiss();
-                if (activity.isFinishing()) {
+                if (!finishProgress(activity, progress)) {
                     return;
                 }
                 if (collector == null) {
@@ -246,6 +233,7 @@ public final class LoadLisaCollectorProject {
     }
 
     private static void startImport(Activity activity, CollectorResource collector) {
+        if (!live(activity)) return;
         if (ProjectSyncInterruption.confirmAndRun(
                 activity, () -> startImport(activity, collector))) {
             return;

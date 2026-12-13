@@ -28,6 +28,14 @@ public final class CollectorImportJournal {
     private CollectorImportJournal() {
     }
 
+    /**
+     * A failed wave cannot consume all future attempts. Only a new serialized sync may start
+     * one further wave after exhaustion. Restoring the UI or finishing a service never refills it.
+     */
+    public static int restoredBudget(int saved, boolean projectSync) {
+        return saved == 0 && projectSync ? 1 : saved;
+    }
+
     public static final class Snapshot {
         public int groupId;
         public String accountName;

@@ -4,13 +4,13 @@
   "views": {
     "docs/manifest.yaml": {
       "layout_id": "lisa:maplibui:metadata:maplibui-module-manifest",
-      "sha256_utf8_lf": "042e5fb82da94c961d17d983c154cfbe0c34f77295affa53939b4c855211ab7b",
+      "sha256_utf8_lf": "24693a42e245a69dd5bce88ec7b1df23b01e8b65e914b9707ce4e8d716f5a527",
       "source_fingerprints": {
         "agent-system/provenance/maplibui-module-manifest.json": "895066487c3c3ad30fb508b22c84d8fb5b971db7023fb53d77fb9b0131ff05b8",
         "docs/scripts/module_manifest_knowledge.py": "6010dfb9a7cfc2cfe4f1afbfde9d865f9d225f07878bac5cf1e99d3ade68405c",
         "docs/scripts/structured_view_proof.py": "bae9d5c0273dbe26bfa4c4467c2c7210cbc75c1677cc25a9a6a4cf347b6bb54c"
       },
-      "ordered_records_sha256": "5ca5b876a58940a0d1b6183d285e7de70ada6281374bc3454de8f14b85d6269a",
+      "ordered_records_sha256": "3aada4d7962e617fe060040834b10e8bf9674f9ca118fa9faf2098d77ee2a6e6",
       "ordered_count": 144
     }
   }

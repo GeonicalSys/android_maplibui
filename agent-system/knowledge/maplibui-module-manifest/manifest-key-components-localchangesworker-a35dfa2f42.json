@@ -12,7 +12,7 @@
       "role": "module_manifest_definition",
       "value": {
         "path": "maplibui/src/main/java/com/nextgis/maplibui/mapui/LocalChangesWorker.java",
-        "responsibility": "Deliver committed local edits using a network-constrained per-map one-off queue and periodic recovery, retaining errors and never writing full-sync clocks."
+        "responsibility": "Deliver committed local edits using a network-constrained per-map one-off queue and periodic recovery, retaining errors and never writing full-sync clocks. Schedule local capture independently of the network and retry delivery only in the owning workspace."
       }
     },
     "manifest-field": {

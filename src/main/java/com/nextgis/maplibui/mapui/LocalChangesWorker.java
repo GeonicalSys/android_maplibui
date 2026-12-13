@@ -26,6 +26,7 @@ import java.util.concurrent.TimeUnit;
 /** Durable, push-only delivery. Account full-sync schedules and completion clocks are independent. */
 public final class LocalChangesWorker extends Worker {
     private static final String PATH = "local_changes_map";
+    private static final String CAPTURE = "protect_upgrade_queue_230";
     private static final String TAG = "local-changes-upload";
     private static final Set<String> PENDING = ConcurrentHashMap.newKeySet();
     private static final Handler HANDLER = new Handler(Looper.getMainLooper());
@@ -36,9 +37,24 @@ public final class LocalChangesWorker extends Worker {
         if (map != null) schedule(context, map.getPath());
     }
     public static void scheduleAll(Context context) {
-        for (CollectorProjectRegistry.ProjectInfo project : CollectorProjectRegistry.listProjects(context))
+        for (CollectorProjectRegistry.ProjectInfo project : CollectorProjectRegistry.listProjects(context)) {
+            captureBeforeNetwork(context, new File(project.getMapPath()));
             schedule(context, new File(project.getMapPath()));
-        schedule(context, ((IGISApplication) context.getApplicationContext()).getMap());
+        }
+        MapBase active = ((IGISApplication) context.getApplicationContext()).getMap();
+        if (active != null) captureBeforeNetwork(context,active.getPath());
+        schedule(context,active);
+    }
+    private static void captureBeforeNetwork(Context context, File directory) {
+        try {
+            if (!directory.isDirectory()) return;
+            String path = directory.getCanonicalPath();
+            Data data = new Data.Builder().putString(PATH,path).putBoolean(CAPTURE,true).build();
+            WorkManager.getInstance(context).enqueueUniqueWork(TAG + "-capture-"
+                            + UUID.nameUUIDFromBytes(path.getBytes(StandardCharsets.UTF_8)), ExistingWorkPolicy.KEEP,
+                    new OneTimeWorkRequest.Builder(LocalChangesWorker.class).setInputData(data).addTag(TAG)
+                            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS).build());
+        } catch (Exception error) { HyperLog.w(Constants.TAG,"Queue protection deferred",error); }
     }
     /** UI requests use a trusted registry identity, never a caller-supplied filesystem path. */
     public static boolean requestProject(Context context,String uid) {
@@ -75,7 +91,8 @@ public final class LocalChangesWorker extends Worker {
     }
 
     @NonNull @Override public Result doWork() {
-        return uploadProject(getApplicationContext(), getInputData().getString(PATH)) ? Result.success() : Result.retry();
+        return uploadProject(getApplicationContext(), getInputData().getString(PATH),getInputData().getBoolean(CAPTURE,false))
+                ? Result.success() : Result.retry();
     }
 
     public static boolean outboundEnabled(NGWVectorLayer layer) {
@@ -107,8 +124,11 @@ public final class LocalChangesWorker extends Worker {
     }
 
     public static boolean uploadProject(Context context, String path) {
+        return uploadProject(context,path,false);
+    }
+    private static boolean uploadProject(Context context, String path, boolean captureOnly) {
         if (path == null) return true;
-        if (!new NetworkUtil(context).isNetworkAvailable()) return false;
+        if (!captureOnly && !new NetworkUtil(context).isNetworkAvailable()) return false;
         ProjectOperationCoordinator.Lease lease = ProjectOperationCoordinator.tryBegin(context, ProjectOperationCoordinator.Kind.DATA_SYNC);
         if (lease == null) return false;
         MapContentProviderHelper map = null;
@@ -131,9 +151,10 @@ public final class LocalChangesWorker extends Worker {
             session = new SyncWorkspaceSession(map);
             try (SyncWorkspaceSession.Scope ignored = session.enter()) {
                 if (background && !map.load()) return false;
-                boolean complete = push(map);
+                boolean complete = push(map,captureOnly);
                 interrupted |= awaitChildren(session, lease);
-                return complete && !session.hasFailed() && !session.isCancelled() && !interrupted && !hasPending(map, null);
+                return complete && !session.hasFailed() && !session.isCancelled() && !interrupted
+                        && (captureOnly || !hasPending(map, null));
             }
         } catch (Exception error) {
             HyperLog.w(Constants.TAG, "Local changes upload deferred; edits retained", error);
@@ -145,19 +166,28 @@ public final class LocalChangesWorker extends Worker {
             } finally { lease.close(); if (interrupted) Thread.currentThread().interrupt(); }
         }
     }
-    private static boolean push(LayerGroup group) {
+    private static boolean push(LayerGroup group, boolean captureOnly) {
         boolean complete = true;
         for (int i = 0; i < group.getLayerCount(); i++) {
             ILayer layer = group.getLayer(i);
-            if (layer instanceof LayerGroup) complete &= push((LayerGroup) layer);
+            if (layer instanceof LayerGroup) complete &= push((LayerGroup) layer,captureOnly);
             else if (layer instanceof NGWVectorLayer) {
                 NGWVectorLayer vector = (NGWVectorLayer) layer;
+                try {
+                if (captureOnly) {
+                    complete &= vector.prepareLegacyUploads();
+                    continue;
+                }
                 vector.cleanupAcknowledgedUploads();
                 if (!outboundEnabled(vector) || FeatureChanges.getChangeCount(
                         DatabaseContext.getDatabaseForLayer(vector, false), vector.getChangeTableName()) == 0) continue;
                 SyncResult result = new SyncResult();
                 boolean sent = vector.sendLocalChanges(result);
                 complete &= sent && !result.hasError();
+                } catch (RuntimeException unavailable) {
+                    HyperLog.w(Constants.TAG,"Layer delivery deferred, queue retained",unavailable);
+                    complete = false;
+                }
             }
         }
         return complete;

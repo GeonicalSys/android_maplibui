@@ -12,7 +12,7 @@
       "role": "module_manifest_definition",
       "value": {
         "path": "maplibui/src/main/java/com/nextgis/maplibui/util/LoadLisaCollectorProject.java",
-        "responsibility": "Load Collector projects from the Web GIS group with keyname lisa using a radio list with dividers and a capped scrolling pane, then reuse the existing isolated-workspace import after Load."
+        "responsibility": "Show a scrollable single-choice list of readable Web GIS projects. Disambiguate duplicate names by folder and ID, reject late callbacks on detached windows and import the chosen ID only after Load."
       }
     },
     "manifest-field": {

@@ -11,6 +11,19 @@ import static org.junit.Assert.assertNull;
 
 public class CollectorImportJournalTest {
     @Test
+    public void exhaustedImportWaitsForTheNextSyncWithoutAnImmediateRetryLoop() throws Exception {
+        CollectorImportJournal.Snapshot source = validSnapshot();
+        source.repairPassesRemaining = 0;
+        CollectorImportJournal.Snapshot restored = CollectorImportJournal.decode(
+                new JSONObject(CollectorImportJournal.encode(source).toString()));
+        assertArrayEquals(source.remoteIds, restored.remoteIds);
+        assertEquals(0, CollectorImportJournal.restoredBudget(restored.repairPassesRemaining, false));
+        assertEquals(1, CollectorImportJournal.restoredBudget(restored.repairPassesRemaining, true));
+        assertEquals(2, CollectorImportJournal.restoredBudget(2, true));
+        assertEquals(0, restored.repairPassesRemaining);
+    }
+
+    @Test
     public void roundTripPreservesResumeState() throws Exception {
         CollectorImportJournal.Snapshot source = validSnapshot();
 

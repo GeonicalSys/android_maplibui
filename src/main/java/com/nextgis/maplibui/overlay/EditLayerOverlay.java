@@ -347,6 +347,7 @@ public class EditLayerOverlay extends Overlay implements MapViewEventListener, G
     }
 
     public void updateGeometryFromMaplibre(GeoGeometry geometry) {
+        com.nextgis.maplib.util.FieldTrace.point("geometry.renderer",geometry);
         setHasEdits(true);
         fillGeometryFromMaplibre(geometry);
         //updateMap();
@@ -557,6 +558,7 @@ public class EditLayerOverlay extends Overlay implements MapViewEventListener, G
         GeoPoint mapPoint = mMap.screenToMap(new GeoPoint(x, y));
         mapPoint.setCRS(GeoConstants.CRS_WEB_MERCATOR);
         mapPoint.project(GeoConstants.CRS_WGS84);
+        com.nextgis.maplib.util.FieldTrace.point("map.selected_wgs84",mapPoint);
         mOverlayPoint.setCoordinates(mapPoint);
         mOverlayPoint.setVisible(true);
     }
@@ -578,6 +580,7 @@ public class EditLayerOverlay extends Overlay implements MapViewEventListener, G
 
 
     public boolean onOptionsItemSelected(int id) {
+        com.nextgis.maplib.util.FieldTrace.event("geometry.command","widget",id,"hasLayer",mLayer!=null,"selected",mSelectedItem!=null);
         if (mLayer == null || mSelectedItem == null)
             return false;
 

@@ -61,7 +61,8 @@ key_components:
     unconstrained measurement.
 - path: maplibui/src/main/java/com/nextgis/maplibui/mapui/LocalChangesWorker.java
   responsibility: Deliver committed local edits using a network-constrained per-map one-off queue and periodic recovery, retaining
-    errors and never writing full-sync clocks.
+    errors and never writing full-sync clocks. Schedule local capture independently of the network and retry delivery only
+    in the owning workspace.
 - path: maplibui/src/main/res/layout-land/fragment_ngw_login.xml
   responsibility: Reflow Web GIS explanation and input/actions into two compact landscape columns before fitting the form,
     preserving field identities and the account-creation link.
@@ -238,8 +239,8 @@ key_components:
   responsibility: Route local GeoJSON, KML, GPX, NGRc and raster MBTiles documents to their matching fill task; raster underlays
     that classify as NGRc/MBTiles go through SharedUnderlayStore with a human layer name.
 - path: maplibui/src/main/java/com/nextgis/maplibui/util/LoadLisaCollectorProject.java
-  responsibility: Load Collector projects from the Web GIS group with keyname lisa using a radio list with dividers and a
-    capped scrolling pane, then reuse the existing isolated-workspace import after Load.
+  responsibility: Show a scrollable single-choice list of readable Web GIS projects. Disambiguate duplicate names by folder
+    and ID, reject late callbacks on detached windows and import the chosen ID only after Load.
 - path: maplibui/src/main/java/com/nextgis/maplibui/util/NGWResourceImportHelper.java
   responsibility: Route a URL-resolved vector or raster resource into the existing fill and map-reload pipeline.
 - path: maplibui/src/main/java/com/nextgis/maplibui/util/CollectorProjectRegistry.java
@@ -323,7 +324,8 @@ key_components:
 - path: maplibui/src/main/java/com/nextgis/maplibui/activity/ModifyAttributesActivity.java
   responsibility: Attribute form and photo attachment processing, required validation after durable checkpoint and before
     feature writes for toolbar and Back Save, shared enabled-by-default coordinate-overlay preferences and a successful result
-    carrying layer, feature and new-row identity so the app host can terminate editing and clear selection.
+    carrying layer, feature and new-row identity so the app host can terminate editing and clear selection. Carry the explicit
+    recording operation through the geometry decision, local commit and independent point readback.
 - path: maplibui/src/main/java/com/nextgis/maplibui/activity/VectorLayerSettingsActivity.java
   responsibility: Preserve NGW synchronization direction on no-op layer-settings visits and allow Collector-owned editable
     layers to recover from server-only mode without reimport.
