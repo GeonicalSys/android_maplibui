@@ -110,14 +110,20 @@ public final class LocalChangesWorker extends Worker {
         return accounts;
     }
     public static boolean hasPending(LayerGroup group, String account) {
+        return hasPending(group, account, false);
+    }
+    private static boolean hasPending(LayerGroup group, String account, boolean readyOnly) {
         for (int i = 0; i < group.getLayerCount(); i++) {
             ILayer layer = group.getLayer(i);
-            if (layer instanceof LayerGroup && hasPending((LayerGroup) layer, account)) return true;
+            if (layer instanceof LayerGroup && hasPending((LayerGroup) layer, account, readyOnly)) return true;
             if (layer instanceof NGWVectorLayer) {
                 NGWVectorLayer vector = (NGWVectorLayer) layer;
-                if (outboundEnabled(vector) && (account == null || account.equals(vector.getAccountName()))
-                        && FeatureChanges.getChangeCount(DatabaseContext.getDatabaseForLayer(vector, false),
-                        vector.getChangeTableName()) > 0) return true;
+                if (account != null && !account.equals(vector.getAccountName())) continue;
+                // Eligibility controls sending, never proof of delivery. Disabled
+                // layers and saved creations outside the queue still need attention.
+                if (!readyOnly ? vector.isChanges() : vector.hasUnqueuedFieldWork() || FeatureChanges.getChangeCount(
+                        DatabaseContext.getDatabaseForLayer(vector, false),vector.getChangeTableName()) > 0)
+                    return true;
             }
         }
         return false;
@@ -133,14 +139,19 @@ public final class LocalChangesWorker extends Worker {
         if (lease == null) return false;
         MapContentProviderHelper map = null;
         SyncWorkspaceSession session = null;
+        ProjectSyncState.Tally tally = new ProjectSyncState.Tally();
+        boolean delivered = false;
+        String uid = null;
         boolean background = false, interrupted = false;
         try {
             File directory = new File(path).getCanonicalFile();
             if(ProjectRecoveryGuard.isDeliveryBlocked(directory))return true;
             File mapFile = null;
             for (CollectorProjectRegistry.ProjectInfo project : CollectorProjectRegistry.listProjects(context))
-                if (directory.equals(new File(project.getMapPath()).getCanonicalFile()))
+                if (directory.equals(new File(project.getMapPath()).getCanonicalFile())) {
                     mapFile = new File(directory, project.getMapName() + Constants.MAP_EXT);
+                    uid = project.getProjectUid();
+                }
             IGISApplication app = (IGISApplication) context.getApplicationContext();
             MapBase active = app.getMap();
             background = active == null || !directory.equals(active.getPath().getCanonicalFile());
@@ -148,20 +159,34 @@ public final class LocalChangesWorker extends Worker {
             ProjectOperationCoordinator.requireScopedSyncDependents();
             map = background ? new MapDrawable(Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888),
                     context, mapFile, app.getLayerFactory(), false) : (MapContentProviderHelper) active;
-            session = new SyncWorkspaceSession(map);
+            session = new SyncWorkspaceSession(map, uid, NgwSyncIo.captureGeneration(), tally);
             try (SyncWorkspaceSession.Scope ignored = session.enter()) {
                 if (background && !map.load()) return false;
                 boolean complete = push(map,captureOnly);
                 interrupted |= awaitChildren(session, lease);
-                return complete && !session.hasFailed() && !session.isCancelled() && !interrupted
-                        && (captureOnly || !hasPending(map, null));
+                boolean drained = complete && !session.hasFailed() && !session.isCancelled() && !interrupted
+                        && !tally.hasReview() && (captureOnly || !hasPending(map, null, true));
+                // A draft may defer its family until the next save. Avoid a busy retry
+                // loop while still reporting incomplete delivery to the employee.
+                delivered = drained && !captureOnly && !hasPending(map, null);
+                return drained;
             }
         } catch (Exception error) {
             HyperLog.w(Constants.TAG, "Local changes upload deferred; edits retained", error);
             return false;
         } finally {
             try {
-                if (session != null) { interrupted |= awaitChildren(session, lease); session.close(); }
+                if (session != null) {
+                    interrupted |= awaitChildren(session, lease);
+                    boolean cancelled = interrupted || session.isCancelled();
+                    session.close();
+                    if (!captureOnly && uid != null) {
+                        ProjectSyncState.Outcome outcome = cancelled ? ProjectSyncState.Outcome.CANCELLED
+                                : delivered ? ProjectSyncState.Outcome.UPLOADED : ProjectSyncState.Outcome.PARTIAL;
+                        if (!tally.save(context, path, uid, outcome))
+                            HyperLog.w(Constants.TAG, "Upload summary unavailable");
+                    }
+                }
                 if (background && map != null) map.closeSyncWorkspace();
             } finally { lease.close(); if (interrupted) Thread.currentThread().interrupt(); }
         }

@@ -941,7 +941,8 @@ public class LayerFillService extends Service implements IProgressor {
             SQLiteDatabase database = DatabaseContext.getDatabaseForLayer(layer, true);
             String changes = layer.getChangeTableName();
             String attachments = layer.getAttachmentsTableName();
-            return (hasLayerTable(database, changes) && FeatureChanges.isRecords(database, changes, null))
+            return layer.hasUnqueuedFieldWork()
+                    || (hasLayerTable(database, changes) && FeatureChanges.isRecords(database, changes, null))
                     || (hasLayerTable(database, attachments) && FeatureAttachments.isChanges(attachments));
         } catch (RuntimeException error) {
             HyperLog.w(Constants.TAG, "Cannot check pending edits before replacing layer remoteId="
@@ -2426,17 +2427,11 @@ public class LayerFillService extends Service implements IProgressor {
                             JSONObject cfg = parseLayerConfigObject(rawConfig);
                             importedRenderMode = LayerConfigUtil.extractRenderMode(cfg);
                             ngwVectorLayer.applyMobileConfigPreservingAuthoritativeSchema(cfg);
-                            ngwVectorLayer.save();
                             mMobileLayerConfigApplied = true;
-                            String hash = LayerConfigUtil.md5(rawConfig.trim());
-                            ngwVectorLayer.getPreferences().edit()
-                                    .putString(SettingsConstants.KEY_PREF_LAST_CONFIG_HASH, hash)
-                                    .apply();
-                            Log.i(Constants.TAG, LOG_LAYER_CONFIG + " applied+saved OK name="
-                                    + ngwVectorLayer.getName());
-                            HyperLog.d(Constants.TAG, LOG_LAYER_CONFIG + " applied OK " + ngwVectorLayer.getName());
                         } catch (Exception e) {
                             Log.e(Constants.TAG, LOG_LAYER_CONFIG + " fromJSON/save failed: " + e.getMessage(), e);
+                            if (LayerConfigUtil.unwrapLayerConfigJsonText(rawConfig).startsWith("{"))
+                                throw new IOException("Invalid published layer configuration", e);
                             HyperLog.exception(Constants.TAG, e);
                         }
                     } else {
@@ -2448,6 +2443,14 @@ public class LayerFillService extends Service implements IProgressor {
                     applyLayerOriginFromIntent(ngwVectorLayer, importedRenderMode);
                     applyCollectorEditableFromIntent(ngwVectorLayer);
                     applyServerWritePermissionFromIntent(ngwVectorLayer);
+                    if (mMobileLayerConfigApplied) {
+                        if (!ngwVectorLayer.saveVerifiedSyncConfig())
+                            throw new IOException("Cannot persist imported sync settings");
+                        ngwVectorLayer.getPreferences().edit()
+                                .putString(SettingsConstants.KEY_PREF_LAST_CONFIG_HASH,
+                                        LayerConfigUtil.md5(rawConfig.trim()))
+                                .apply();
+                    }
                     return true;
                 } catch (IOException e) {
                     if (!NetworkUtil.isTransientNetworkFailure(e) || attempt >= NGW_FILL_MAX_ATTEMPTS) {
@@ -2501,10 +2504,7 @@ public class LayerFillService extends Service implements IProgressor {
             }
             boolean canWrite = mEnqueueBundle.getBoolean(KEY_SERVER_WRITE_PERMITTED, false);
             ngwVectorLayer.setIsEditable(canWrite);
-            if (!canWrite) {
-                // Keep server-to-device refresh available but never enqueue writes to the server.
-                ngwVectorLayer.setSyncDirection(2);
-            }
+            ngwVectorLayer.applyWritePermission(canWrite);
             try {
                 ngwVectorLayer.save();
             } catch (Exception e) {

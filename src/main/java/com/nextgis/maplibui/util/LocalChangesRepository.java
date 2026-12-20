@@ -38,9 +38,16 @@ public final class LocalChangesRepository {
         public final CollectorProjectRegistry.ProjectInfo project;
         public final List<Row> rows;
         public final long total,queueCount,confirmedCount,reviewCount,lastFullSync,offset;
+        public final long pendingFeatures,pendingFiles,unqueuedFeatures;
+        public final ProjectSyncState.Attempt attempt;
         public final boolean recoveryHeld,deliveryBlocked;
         Page(CollectorProjectRegistry.ProjectInfo project,List<Row> rows,long total,long queue,long confirmed,long review,
-                long lastFullSync,long offset,boolean recoveryHeld,boolean deliveryBlocked) {
+                long lastFullSync,long offset,boolean recoveryHeld,boolean deliveryBlocked,ProjectSyncState.Attempt attempt,
+                long pendingFeatures,long pendingFiles,long unqueuedFeatures) {
+            this.pendingFeatures=pendingFeatures;
+            this.pendingFiles=pendingFiles;
+            this.unqueuedFeatures=unqueuedFeatures;
+            this.attempt = attempt;
             this.project=project;this.rows=Collections.unmodifiableList(rows);this.total=total;queueCount=queue;
             confirmedCount=confirmed;reviewCount=review;this.lastFullSync=lastFullSync;this.offset=offset;this.recoveryHeld=recoveryHeld;
             this.deliveryBlocked=deliveryBlocked;
@@ -153,7 +160,9 @@ public final class LocalChangesRepository {
         else if(receipt!=null&&UploadOperationJournal.LOCAL_MISSING.equals(receipt.state)
                 ||!operation.endsWith("delete")&&!featureExists(db,layer,feature)) {state=State.MISSING;action=Action.RECOVERY;reason="local_row_missing";}
         else if(receipt!=null&&UploadOperationJournal.READ_FAILED.equals(receipt.state)) {state=State.READ_ERROR;reason=receipt.reason;}
-        else if(LegacyUploadStore.contains(db,layer.table,identity)) {
+        else if(receipt!=null && UploadOperationJournal.UNCERTAIN.equals(receipt.state)) {
+            state=State.REVIEW;action=Action.REVIEW;reason=receipt.reason;
+        } else if(LegacyUploadStore.contains(db,layer.table,identity)) {
             state=State.QUEUED;action=Action.SEND;
             if(receipt==null) reason="upgrade_waiting";
             else if(receipt.remoteId>=0) reason="upgrade_local_finish";
@@ -185,6 +194,7 @@ public final class LocalChangesRepository {
         File database=new File(workspace,"layers.db");if(!database.isFile())throw new IOException("Project database is unavailable");
         boolean held=ProjectRecoveryGuard.isHeld(workspace),blocked=ProjectRecoveryGuard.isDeliveryBlocked(workspace);List<Row> rows=new ArrayList<>();
         long total=0,queued=0,confirmed=0,review=0,skip=offset;
+        long features=0,files=0,outside=0;
         try(SQLiteDatabase db=SQLiteDatabase.openDatabase(database.getPath(),null,SQLiteDatabase.OPEN_READONLY)) {
             TreeMap<String,LayerInfo> layers=new TreeMap<>();
             for(UnderlayWorkspaceIndex.Link link:UnderlayWorkspaceIndex.layers(new File(workspace,project.getMapName()+Constants.MAP_EXT)))
@@ -206,12 +216,44 @@ public final class LocalChangesRepository {
             if(layers.size()>2000)throw new IOException("Too many layers for this changes page");
             for(LayerInfo layer:layers.values()) {
                 String changes=layer.table+"_changes";boolean exists=tableExists(db,changes);
-                long count=exists?DatabaseUtils.longForQuery(db,"SELECT count(*) FROM "+quoted(changes)+" WHERE "+operations(),null):0;
+                long count=0;
+                if(exists) {
+                    // Scan only queue rows, including entries outside the visible page.
+                    String attachment="("+Constants.FIELD_OPERATION+" & "+Constants.CHANGE_OPERATION_ATTACH+")";
+                    try(Cursor counts=db.rawQuery("SELECT count(*),count(DISTINCT CASE WHEN "+attachment+"=0 THEN "
+                            +Constants.FIELD_FEATURE_ID+" END),count(DISTINCT CASE WHEN "+attachment+"!=0 THEN "
+                            +Constants.FIELD_FEATURE_ID+"||'/'||"+Constants.FIELD_ATTACH_ID+" END) FROM "
+                            +quoted(changes)+" WHERE "+operations(),null)) {
+                        if(!counts.moveToFirst())throw new IOException("Queue counts unavailable");
+                        count=counts.getLong(0);
+                        features+=counts.getLong(1);
+                        files+=counts.getLong(2);
+                    }
+                }
                 long old=UploadOperationJournal.historyCount(db,layer.table,changes);
                 total=Math.addExact(total,Math.addExact(count,old));queued=Math.addExact(queued,count);
                 confirmed=Math.addExact(confirmed,UploadOperationJournal.count(db,layer.table,UploadOperationJournal.CONFIRMED));
                 for(String state:new String[]{UploadOperationJournal.UNCERTAIN,UploadOperationJournal.SENDING,UploadOperationJournal.ACCEPTED,UploadOperationJournal.LOCAL_MISSING,UploadOperationJournal.READ_FAILED})
                     review=Math.addExact(review,UploadOperationJournal.count(db,layer.table,state));
+                if (exists && layer.directory != null && tableExists(db,layer.table)) {
+                    try (Cursor saved = FeatureSaveJournal.unqueuedCandidates(db,layer.table,changes)) {
+                        long unqueued = saved.getCount();
+                        outside += unqueued;
+                        total += unqueued;
+                        review += unqueued;
+                        if (skip >= unqueued) skip -= unqueued;
+                        else if (rows.size() < limit) {
+                            saved.moveToPosition((int)skip - 1);
+                            while (rows.size() < limit && saved.moveToNext()) {
+                                long id = saved.getLong(0);
+                                rows.add(new Row(uid,layer,-1,id,-1,"unknown","",
+                                        label(db,layer,id),"","field_review_incomplete",-1,0,
+                                        State.REVIEW,Action.NONE,false));
+                            }
+                            skip = 0;
+                        }
+                    }
+                }
                 if(skip>=count)skip-=count;
                 else if(rows.size()<limit) {
                     String identity=FeatureChanges.hasOperationIdentity(db,changes)?FeatureChanges.OPERATION_UUID:"NULL AS "+FeatureChanges.OPERATION_UUID;
@@ -228,7 +270,8 @@ public final class LocalChangesRepository {
                 }
             }
         }
-        return new Page(project,rows,total,queued,confirmed,review,ProjectSyncState.lastComplete(context,workspace.getPath()),offset,held,blocked);
+        return new Page(project,rows,total,queued,confirmed,review,ProjectSyncState.lastComplete(context,workspace.getPath()),
+                offset,held,blocked,ProjectSyncState.lastAttempt(context,workspace.getPath(),uid),features,files,outside);
     }
 
     public interface LayerAction<T> {T run(NGWVectorLayer layer) throws Exception;}

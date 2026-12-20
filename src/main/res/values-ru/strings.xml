@@ -22,6 +22,8 @@
   -->
 
 <resources>
+    <string name="sync_webgis_summary">Исправлено слоёв — %1$d. Подтверждено операций — %2$d. Слоёв для сверки — %3$d.</string>
+    <string name="sync_webgis_required">Синхронизацией управляет ВебГИС</string>
     <string name="choose_feature_type">Выберите тип объекта</string>
     <string name="feature_type_unavailable">Не удалось подготовить этот тип объекта. Обновите настройки проекта и попробуйте снова.</string>
     <string name="layer_pending_changes">Несинхронизированные изменения</string>

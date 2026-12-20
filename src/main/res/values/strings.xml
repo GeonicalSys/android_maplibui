@@ -22,6 +22,8 @@
   -->
 
 <resources>
+    <string name="sync_webgis_summary">Layers repaired: %1$d. Confirmed operations: %2$d. Layers to review: %3$d.</string>
+    <string name="sync_webgis_required">Synchronization is managed by WebGIS</string>
     <string name="choose_feature_type">Choose object type</string>
     <string name="feature_type_unavailable">This object type could not be prepared. Update the project settings and try again.</string>
     <string name="layer_pending_changes">Unsynchronized changes</string>
