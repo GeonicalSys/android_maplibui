@@ -253,6 +253,34 @@ public abstract class GISApplication extends Application
         mGpsEventSource = new GpsEventSource(this);
         mSharedPreferences = PreferenceManager.getDefaultSharedPreferences(this);
 
+        // Existing applications may preload a saved map asynchronously. First-run
+        // creation must still have the map before onFirstRun builds the base layers.
+        boolean firstRun = mSharedPreferences.getBoolean(SettingsConstantsUI.KEY_PREF_APP_FIRST_RUN, true);
+        if (firstRun || !deferSavedMapLoad()) loadStartupMap();
+
+        restoreCollectorImportJournal();
+
+        boolean mIsDarkTheme = ControlHelper.isDarkTheme(this);
+        setTheme(getThemeId(mIsDarkTheme));
+
+        if (firstRun) {
+            onFirstRun();
+            mSharedPreferences.edit().putBoolean(SettingsConstantsUI.KEY_PREF_APP_FIRST_RUN, false).commit();
+        }
+
+        if (isDefaultProcess()) {
+            new Handler(Looper.getMainLooper()).postDelayed(this::resetSyncTime, 2000);
+            new Handler(Looper.getMainLooper()).postDelayed(
+                    this::resumeCollectorImportAfterProcessRestartIfNeeded, 5000);
+        }
+
+        initializeMapbox();
+    }
+
+    protected boolean deferSavedMapLoad() { return false; }
+
+    protected final void loadStartupMap() {
+
         try {
             getMap();
         } catch (Exception ex){
@@ -285,7 +313,7 @@ public abstract class GISApplication extends Application
             }
 
             final String finalWarning = getResources().getString(warning);
-            new Handler().postDelayed(new Runnable() {
+            new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
                 @Override
                 public void run() {
                     Intent msg = new Intent(MESSAGE_ALERT_INTENT);
@@ -297,32 +325,6 @@ public abstract class GISApplication extends Application
             },1000);
         }
 
-        restoreCollectorImportJournal();
-
-        boolean mIsDarkTheme = ControlHelper.isDarkTheme(this);
-        setTheme(getThemeId(mIsDarkTheme));
-
-        if (mSharedPreferences.getBoolean(SettingsConstantsUI.KEY_PREF_APP_FIRST_RUN, true)) {
-            onFirstRun();
-            SharedPreferences.Editor edit = mSharedPreferences.edit();
-            edit.putBoolean(SettingsConstantsUI.KEY_PREF_APP_FIRST_RUN, false);
-            edit.commit();
-        }
-
-        final boolean isDefaultProcess = isDefaultProcess();
-
-        if (isDefaultProcess) {
-            new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
-                @Override
-                public void run() {
-                    resetSyncTime();
-                }
-            }, 2000);
-            new Handler(Looper.getMainLooper()).postDelayed(
-                    this::resumeCollectorImportAfterProcessRestartIfNeeded, 5000);
-        }
-
-        initializeMapbox();
     }
 
     private boolean isDefaultProcess() {
