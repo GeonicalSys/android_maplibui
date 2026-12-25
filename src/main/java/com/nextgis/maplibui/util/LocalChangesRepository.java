@@ -330,6 +330,141 @@ public final class LocalChangesRepository {
         if(ProjectRecoveryGuard.isSyncBlocked(new File(project(context,uid).getMapPath())))return false;
         return LocalChangesWorker.requestProject(context,uid);
     }
+    /**
+     * The worker owns the scoped sync lease. The original remains the only sender
+     * while present. Otherwise require a matching local archive receipt and check
+     * the registered family before handing the queue to a single restored project.
+     */
+    public static boolean recoverConfirmedCopy(Context context, String uid, MapContentProviderHelper map)
+            throws IOException, JSONException {
+        File workspace = map.getPath().getCanonicalFile();
+        if (uid == null || !workspace.equals(new File(project(context, uid).getMapPath()).getCanonicalFile())
+                || !ProjectRecoveryGuard.isHeld(workspace) || ProjectRecoveryGuard.isDeliveryBlocked(workspace))
+            return false;
+        JSONObject identity = ProjectRecoveryGuard.heldIdentity(workspace);
+        JSONObject origin = identity.getJSONObject("source");
+        String sourceUid = origin.getString("uid");
+        if (sourceUid.isEmpty() || uid.equals(sourceUid) || identity.has("prior_delivery_owner")) return false;
+        boolean missingSource = ProjectArchiveManager.sourceMissingHere(context, origin);
+        File sourceDb = null;
+        for (CollectorProjectRegistry.ProjectInfo candidate : CollectorProjectRegistry.listProjects(context)) {
+            if (!sourceUid.equals(candidate.getProjectUid())) continue;
+            File directory = new File(candidate.getMapPath()).getCanonicalFile();
+            if (sourceDb != null || directory.equals(workspace) || ProjectRecoveryGuard.isSyncBlocked(directory)
+                    || !directory.getPath().equals(origin.getString("workspace_path"))
+                    || !candidate.getMapName().equals(origin.getString("map_name"))) return false;
+            if (missingSource && Files.notExists(directory.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS))
+                continue;
+            sourceDb = new File(directory, "layers.db");
+            if (!sourceDb.isFile() || Files.isSymbolicLink(sourceDb.toPath())
+                    || Files.isSameFile(sourceDb.toPath(), new File(workspace, "layers.db").toPath())) return false;
+        }
+        List<com.nextgis.maplib.api.ILayer> layers = new ArrayList<>();
+        LayerGroup.getLayersByType(map, Constants.LAYERTYPE_NGW_VECTOR, layers);
+        SQLiteDatabase db = map.getDatabase(false);
+        Set<String> known = new HashSet<>();
+        if (missingSource && sourceDb == null) {
+            // Claim only a device-local archive whose owner has gone away. A second
+            // restored workspace cannot inherit a second outbound queue.
+            Set<String> family = ProjectRecoveryGuard.family(workspace, uid);
+            for (CollectorProjectRegistry.ProjectInfo other : CollectorProjectRegistry.listProjects(context)) {
+                if (uid.equals(other.getProjectUid()) || sourceUid.equals(other.getProjectUid())) continue;
+                File directory = new File(other.getMapPath()).getCanonicalFile();
+                if (Collections.disjoint(family, ProjectRecoveryGuard.family(directory, other.getProjectUid())))
+                    continue;
+                if (ProjectRecoveryGuard.isSyncBlocked(directory)) continue;
+                if (sourceDb != null || directory.equals(workspace)) return false;
+                sourceDb = new File(directory, "layers.db");
+                if (!sourceDb.isFile() || Files.isSymbolicLink(sourceDb.toPath())
+                        || Files.isSameFile(sourceDb.toPath(), new File(workspace, "layers.db").toPath())) return false;
+            }
+            if (sourceDb == null) {
+                if (identity.getJSONObject("layers").length() != layers.size()) return false;
+                for (com.nextgis.maplib.api.ILayer item : layers) {
+                    NGWVectorLayer vector = (NGWVectorLayer) item;
+                    if (!known.add(vector.getPath().getName()) || vector.hasUnqueuedFieldWork()) return false;
+                }
+                if (hasUnknownWork(db, known)) return false;
+                try (Cursor tables = db.rawQuery("SELECT name FROM sqlite_master WHERE type='table'", null)) {
+                    while (tables.moveToNext()) {
+                        String table = tables.getString(0);
+                        if (table.endsWith("_changes") && (!changesTable(db, table)
+                                || !known.contains(table.substring(0, table.length() - "_changes".length()))
+                                && DatabaseUtils.longForQuery(db, "SELECT count(*) FROM " + quoted(table), null) != 0))
+                            return false;
+                    }
+                }
+                LayerDatabaseTransaction.run(db, () -> {
+                    for (com.nextgis.maplib.api.ILayer item : layers)
+                        ((NGWVectorLayer) item).prepareArchivedDelivery();
+                    return null;
+                });
+                // Persist the automatic recovery cohort before lifting the file guard.
+                // A crash here leaves a held workspace with idempotently staged rows.
+                if (Thread.currentThread().isInterrupted() || NgwSyncIo.isCancellationRequested()
+                        || !ProjectArchiveManager.sourceMissingHere(context, origin)) return false;
+                ProjectRecoveryGuard.release(workspace, identity);
+                return true;
+            }
+        }
+        try (SQLiteDatabase source = sourceDb == null ? null
+                : SQLiteDatabase.openDatabase(sourceDb.getPath(), null, SQLiteDatabase.OPEN_READONLY)) {
+            for (com.nextgis.maplib.api.ILayer layer : layers) {
+                NGWVectorLayer vector = (NGWVectorLayer) layer;
+                if (!known.add(vector.getPath().getName())) return false;
+                try {
+                    vector.recoverArchivedAcknowledgements(source);
+                } catch (java.io.InterruptedIOException interrupted) {
+                    throw interrupted;
+                } catch (IOException | RuntimeException unavailable) {
+                    SyncWorkspaceSession.observe(vector, "upload_incomplete", 0, null, 0, unavailable);
+                }
+            }
+        }
+        // Release only a drained copy. Do not transfer ownership of any pending
+        // operation or disable a working original that may have unrelated edits.
+        return LayerDatabaseTransaction.run(db, () -> {
+            if (Thread.currentThread().isInterrupted() || NgwSyncIo.isCancellationRequested()
+                    || ProjectRecoveryGuard.isDeliveryBlocked(workspace)) return false;
+            for (com.nextgis.maplib.api.ILayer layer : layers) {
+                NGWVectorLayer vector = (NGWVectorLayer) layer;
+                if (vector.hasUnqueuedFieldWork() || !vector.isRecoveryQueueReviewed()) return false;
+            }
+            if (hasUnknownWork(db, known)) return false;
+            try (Cursor tables = db.rawQuery("SELECT name FROM sqlite_master WHERE type='table'", null)) {
+                while (tables.moveToNext()) {
+                    String table = tables.getString(0);
+                    if (table.endsWith("_changes") && (!changesTable(db, table)
+                            || DatabaseUtils.longForQuery(db, "SELECT count(*) FROM " + quoted(table), null) != 0))
+                        return false;
+                }
+            }
+            try {
+                if (identity.getJSONObject("layers").length() != known.size()) return false;
+                ProjectRecoveryGuard.release(workspace, identity);
+                return true;
+            } catch (IOException | JSONException changed) {
+                throw new android.database.sqlite.SQLiteException("Cannot verify restored workspace", changed);
+            }
+        });
+    }
+
+    // A deleted layer may have a history of already delivered operations.
+    // Neither that history nor the retired layer can own a pending change.
+    private static boolean hasUnknownWork(SQLiteDatabase db, Set<String> known) {
+        for (String layer : UploadOperationJournal.layers(db)) {
+            if (known.contains(layer)) continue;
+            for (int offset = 0; ; offset += 200) {
+                List<UploadOperationJournal.Entry> page = UploadOperationJournal.page(db, layer, 200, offset);
+                for (UploadOperationJournal.Entry item : page)
+                    if (!UploadOperationJournal.CONFIRMED.equals(item.state)) return true;
+                if (page.size() < 200) break;
+                if (offset > Integer.MAX_VALUE - 200) return true;
+            }
+        }
+        return false;
+    }
+
     public static final class SiblingAcknowledgementException extends RuntimeException {
         public SiblingAcknowledgementException() {super("Another project copy already has a server acknowledgement");}
     }

@@ -202,6 +202,11 @@ public final class ProjectArchiveManager {
                 }
                 unchangedWorkspace(context,map.getPath(),records);
                 verify(temporary,project.getProjectUid(),db.getVersion(),Long.MAX_VALUE);checkAccounts(context,source);
+                JSONObject local = new JSONObject().put("uid", project.getProjectUid())
+                        .put("workspace", map.getPath().getCanonicalPath()).put("name", project.getName());
+                if (!context.getSharedPreferences(LOCAL_ARCHIVES, Context.MODE_PRIVATE).edit()
+                        .putString(hash(temporary), local.toString()).commit())
+                    throw new IOException("Could not record archive ownership");
                 Files.move(temporary.toPath(),result.toPath(),StandardCopyOption.ATOMIC_MOVE);
                 db.setTransactionSuccessful();
             } finally {db.endTransaction();}
@@ -294,8 +299,54 @@ public final class ProjectArchiveManager {
         }
     }
 
+    // This receipt never travels inside the archive. A ZIP alone cannot claim a missing sender.
+    private static final String LOCAL_ARCHIVES = "local_project_archive_sources_v1";
+
+    private static JSONObject localReceipt(Context context, String digest) throws JSONException {
+        String encoded = context.getSharedPreferences(LOCAL_ARCHIVES, Context.MODE_PRIVATE)
+                .getString(digest, null);
+        return encoded == null ? null : new JSONObject(encoded);
+    }
+
+    static boolean sourceMissingHere(Context context, JSONObject origin) throws IOException, JSONException {
+        if (!origin.has("archive_sha256")) return false;
+        JSONObject known = localReceipt(context, origin.getString("archive_sha256"));
+        if (known == null || !known.getString("uid").equals(origin.getString("uid"))
+                || !known.getString("workspace").equals(origin.getString("workspace_path"))) return false;
+        // Use the local creation receipt only. Unmounted or unreadable storage is not absence.
+        File path = new File(known.getString("workspace"));
+        File parent = path.getParentFile();
+        return parent != null && parent.isDirectory() && parent.canRead()
+                && path.equals(path.getCanonicalFile())
+                && Files.notExists(path.toPath(), LinkOption.NOFOLLOW_LINKS);
+    }
+
+    /** The ordinary API still requires the exact expected project. Only a known local
+     * backup can be restored from the list after its original workspace was removed. */
+    public static CollectorProjectRegistry.ProjectInfo restoreOnDevice(Context context, File archive,
+            CollectorProjectRegistry.ProjectInfo active, String copyNameFormat, int databaseVersion) throws Exception {
+        String digest = hash(archive);
+        JSONObject known = localReceipt(context, digest);
+        String uid = active == null ? null : active.getProjectUid();
+        if (known != null && !known.getString("uid").equals(uid)) {
+            JSONObject origin = new JSONObject().put("archive_sha256", digest)
+                    .put("uid", known.getString("uid")).put("workspace_path", known.getString("workspace"));
+            if (!sourceMissingHere(context, origin)) throw new IOException("Archive belongs to another project");
+            uid = known.getString("uid");
+        }
+        if (uid == null) throw new IOException("Archive origin unavailable");
+        String name = known != null ? known.getString("name") : active.getName();
+        return restoreVerified(context, archive, uid, String.format(copyNameFormat, name), databaseVersion, digest);
+    }
+
     public static CollectorProjectRegistry.ProjectInfo restore(Context context,File archive,
             CollectorProjectRegistry.ProjectInfo expected,String name,int databaseVersion) throws Exception {
+        if (expected == null) throw new IOException("Archive origin unavailable");
+        return restoreVerified(context, archive, expected.getProjectUid(), name, databaseVersion, null);
+    }
+
+    private static CollectorProjectRegistry.ProjectInfo restoreVerified(Context context,File archive,
+            String expectedUid,String name,int databaseVersion,String digest) throws Exception {
         ProjectOperationCoordinator.Lease lease=ProjectOperationCoordinator.tryBegin(context,ProjectOperationCoordinator.Kind.PROJECT_RESTORE);
         if(lease==null)throw new IOException("Project is busy with an active operation");
         File mapRoot=context.getExternalFilesDir(SettingsConstants.KEY_PREF_MAP);
@@ -303,7 +354,8 @@ public final class ProjectArchiveManager {
         File projects=new File(mapRoot,"collector_projects"),stage=new File(projects,".restore-"+UUID.randomUUID());
         try {
             UnderlayFiles.directory(projects);
-            JSONObject manifest=verify(archive,expected.getProjectUid(),databaseVersion,projects.getUsableSpace());
+            JSONObject manifest=verify(archive,expectedUid,databaseVersion,projects.getUsableSpace());
+            if (digest != null && !digest.equals(hash(archive))) throw new IOException("Archive changed");
             checkAccounts(context,manifest.getJSONObject("source"));
             UnderlayFiles.directory(stage);
             try(ZipFile zip=new ZipFile(archive)) {
@@ -348,6 +400,8 @@ public final class ProjectArchiveManager {
             }
             JSONObject origin=new JSONObject(manifest.getJSONObject("source").toString())
                     .put("archive_sha256",hash(archive)).put("archive_created",manifest.getLong("created"));
+            if (digest != null && !digest.equals(origin.getString("archive_sha256")))
+                throw new IOException("Archive changed during restore");
             ProjectRecoveryGuard.mark(workspace,origin);
             checkAccounts(context,manifest.getJSONObject("source"));checkCancelled();
             return CollectorProjectRegistry.registerRecoveredProject(context,workspace,name,

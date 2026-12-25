@@ -14,6 +14,7 @@ import com.nextgis.maplib.api.ILayer;
 import com.nextgis.maplib.map.*;
 import com.nextgis.maplib.util.*;
 import com.nextgis.maplibui.util.CollectorProjectRegistry;
+import com.nextgis.maplibui.util.LocalChangesRepository;
 import com.nextgis.maplibui.util.ProjectOperationCoordinator;
 import java.io.File;
 import java.nio.charset.StandardCharsets;
@@ -132,14 +133,39 @@ public final class LocalChangesWorker extends Worker {
     public static boolean uploadProject(Context context, String path) {
         return uploadProject(context,path,false);
     }
+    public interface AttemptOwner {
+        UploadTally startUploadAttempt();
+    }
+
+    public static class UploadTally extends ProjectSyncState.Tally {
+        public void layerResult(SyncResult part) { }
+        public void finishUpload(boolean complete, boolean interrupted) { }
+    }
+
     private static boolean uploadProject(Context context, String path, boolean captureOnly) {
-        if (path == null) return true;
-        if (!captureOnly && !new NetworkUtil(context).isNetworkAvailable()) return false;
+        if (captureOnly) return deliver(context, path, true, new UploadTally());
+        Context app = context.getApplicationContext();
+        UploadTally tally = app instanceof AttemptOwner
+                ? ((AttemptOwner) app).startUploadAttempt() : new UploadTally();
+        boolean complete = false;
+        try {
+            complete = deliver(context, path, false, tally);
+            return complete;
+        } finally {
+            tally.finishUpload(complete, Thread.currentThread().isInterrupted());
+        }
+    }
+
+    private static boolean deliver(Context context, String path, boolean captureOnly, UploadTally tally) {
+        if (path == null) return false;
+        if (!captureOnly && !new NetworkUtil(context).isNetworkAvailable()) {
+            tally.observe(null,"offline",0,null,0,null);
+            return false;
+        }
         ProjectOperationCoordinator.Lease lease = ProjectOperationCoordinator.tryBegin(context, ProjectOperationCoordinator.Kind.DATA_SYNC);
         if (lease == null) return false;
         MapContentProviderHelper map = null;
         SyncWorkspaceSession session = null;
-        ProjectSyncState.Tally tally = new ProjectSyncState.Tally();
         boolean delivered = false;
         String uid = null;
         boolean background = false, interrupted = false;
@@ -162,7 +188,16 @@ public final class LocalChangesWorker extends Worker {
             session = new SyncWorkspaceSession(map, uid, NgwSyncIo.captureGeneration(), tally);
             try (SyncWorkspaceSession.Scope ignored = session.enter()) {
                 if (background && !map.load()) return false;
-                boolean complete = push(map,captureOnly);
+                if (ProjectRecoveryGuard.isHeld(directory)) {
+                    // Resolve the registered sender before preparing any recovered rows.
+                    // The surviving copy must prove its local origin before taking over.
+                    if (captureOnly) return true;
+                    if (!LocalChangesRepository.recoverConfirmedCopy(context, uid, map)) {
+                        tally.observe(map, "review_required", -1, null, 0, null);
+                        return false;
+                    }
+                }
+                boolean complete = push(map,captureOnly,tally);
                 interrupted |= awaitChildren(session, lease);
                 boolean drained = complete && !session.hasFailed() && !session.isCancelled() && !interrupted
                         && !tally.hasReview() && (captureOnly || !hasPending(map, null, true));
@@ -191,27 +226,41 @@ public final class LocalChangesWorker extends Worker {
             } finally { lease.close(); if (interrupted) Thread.currentThread().interrupt(); }
         }
     }
-    private static boolean push(LayerGroup group, boolean captureOnly) {
+    private static boolean push(LayerGroup group, boolean captureOnly, UploadTally tally) {
         boolean complete = true;
         for (int i = 0; i < group.getLayerCount(); i++) {
             ILayer layer = group.getLayer(i);
-            if (layer instanceof LayerGroup) complete &= push((LayerGroup) layer,captureOnly);
+            if (layer instanceof LayerGroup) complete &= push((LayerGroup) layer,captureOnly,tally);
             else if (layer instanceof NGWVectorLayer) {
                 NGWVectorLayer vector = (NGWVectorLayer) layer;
-                try {
-                if (captureOnly) {
-                    complete &= vector.prepareLegacyUploads();
-                    continue;
-                }
-                vector.cleanupAcknowledgedUploads();
-                if (!outboundEnabled(vector) || FeatureChanges.getChangeCount(
-                        DatabaseContext.getDatabaseForLayer(vector, false), vector.getChangeTableName()) == 0) continue;
                 SyncResult result = new SyncResult();
-                boolean sent = vector.sendLocalChanges(result);
-                complete &= sent && !result.hasError();
+                try {
+                    if (captureOnly) {
+                        complete &= vector.prepareLegacyUploads();
+                        continue;
+                    }
+                    vector.cleanupAcknowledgedUploads();
+                    if (!vector.prepareImmediateUpload(result)) {
+                        complete = false;
+                        continue;
+                    }
+                    if (FeatureChanges.getChangeCount(DatabaseContext.getDatabaseForLayer(vector, false),
+                            vector.getChangeTableName()) == 0) {
+                        complete &= !result.hasError();
+                        continue;
+                    }
+                    if (!outboundEnabled(vector)) {
+                        complete = false;
+                        continue;
+                    }
+                    boolean sent = vector.sendLocalChanges(result);
+                    complete &= sent && !result.hasError();
                 } catch (RuntimeException unavailable) {
                     HyperLog.w(Constants.TAG,"Layer delivery deferred, queue retained",unavailable);
                     complete = false;
+                    tally.observe(layer,"upload_incomplete",0,null,0,unavailable);
+                } finally {
+                    if (!captureOnly) tally.layerResult(result);
                 }
             }
         }
