@@ -397,6 +397,10 @@ public class NGWSettingsFragment
                 layerSync.setIconSpaceReserved(false);
                 layerSync.setTitle(ngwLayer.getName());
                 layerSync.setChecked(0 == (ngwLayer.getSyncType() & Constants.SYNC_NONE));
+                if (ngwLayer.isSyncRequired()) {
+                    layerSync.setEnabled(false);
+                    layerSync.setSummary(R.string.sync_webgis_required);
+                }
                 //layerSync.setKey("" + ngwLayer.getId());
 
                 if (ngwLayer instanceof ILayerUI) {

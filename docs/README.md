@@ -6,6 +6,12 @@ last_verified: 2026-11-02
 
 # maplibui — GIS UI, layer fill и мобильные проекты
 
+## NextGIS ID sign-in
+
+The shared sign-in screen labels the first field Login (Логин in Russian). In both
+orientations it uses a text keyboard without automatic capitalization or suggestions.
+Username autofill and sign-in with an email address remain available.
+
 ## Script notices with normal font and scrolling — 17.11.2026
 
 Only `ProjectScriptFormController` messages use `ScriptNoticeDialogs`; global
@@ -71,6 +77,10 @@ App gitlink adoption или выпуск APK.
 отложено на UI. Это закрывает новый прямой SQLite путь при Collector switch и
 удалении проекта. Старый HTTP tile server удалён; его clearLayers больше не вызывается.
 Обычное пересоздание Activity использует отдельное nonterminal закрытие источников.
+При повторном запуске приложение может отложить загрузку через `deferSavedMapLoad()`.
+В таком случае приложение вызывает `loadStartupMap()` из своей фоновой очереди
+до восстановления окна карты. Предупреждения отправляются через основной Looper.
+По умолчанию и при первом запуске карта загружается в `GISApplication.onCreate()`.
 Layer order, sync-workspace owner, deferred reload и recording sessions не меняются.
 Контракт нижней библиотеки: `maplib/docs/sqlite-vector-source-bridge.md`;
 новые pure ownership/dispatcher tests не заменяют native project-switch проверку.
@@ -150,6 +160,8 @@ Startup migration pending state is observable for isolated fixtures. Contracts:
 consuming root docs/architecture/shared-tracks.md and classic-style-verification.md.
 
 ## Доставка сохранённых локальных изменений
+
+В версии 230 LocalChangesWorker ставит при запуске также задание без сетевых запросов для фиксации старой очереди. При обычной отправке действует тот же владелец карты. Связанный с обновлением журнал использует автоматическую сверку. Отдельная восстановленная копия сохраняет блокировку второго отправителя. Диагностика передаёт через форму номер операции, фиксирует выбор геометрии и отдельно читает результат сохранения.
 
 GISApplication направляет after-commit callback нижней библиотеки в
 LocalChangesWorker. События карты объединяются за секунду в network-constrained

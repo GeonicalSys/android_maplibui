@@ -12,7 +12,7 @@
       "role": "module_manifest_definition",
       "value": {
         "path": "maplibui/src/main/java/com/nextgis/maplibui/activity/ModifyAttributesActivity.java",
-        "responsibility": "Attribute form and photo attachment processing, required validation after durable checkpoint and before feature writes for toolbar and Back Save, shared enabled-by-default coordinate-overlay preferences and a successful result carrying layer, feature and new-row identity so the app host can terminate editing and clear selection."
+        "responsibility": "Attribute form and photo attachment processing, required validation after durable checkpoint and before feature writes for toolbar and Back Save, shared enabled-by-default coordinate-overlay preferences and a successful result carrying layer, feature and new-row identity so the app host can terminate editing and clear selection. Carry the explicit recording operation through the geometry decision, local commit and independent point readback."
       }
     },
     "manifest-field": {

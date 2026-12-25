@@ -382,7 +382,7 @@ public class LayerFillProgressDialogFragment extends Fragment {
                                 if (account != null) {
                                     boolean mobileConfigApplied = intent.getBooleanExtra(
                                             LayerFillService.KEY_MOBILE_LAYER_CONFIG_APPLIED, false);
-                                    if (mobileConfigApplied) {
+                                    if (mobileConfigApplied || ngwLayer.isSyncRequired()) {
                                         boolean layerSyncOff = (ngwLayer.getSyncType() & Constants.SYNC_NONE) != 0;
                                         if (!layerSyncOff) {
                                             NGWSettingsFragment.setAccountSyncEnabled(

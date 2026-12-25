@@ -15,6 +15,8 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.io.File;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
@@ -157,6 +159,90 @@ public final class FeatureFormDraftStore {
             if(DraftQuarantineStore.preservePreferences(context,"unreadable_preferences"))clearInternal(context,null);
             return null;
         }
+    }
+
+    static synchronized String operationForArchive(Context context, String workspace) {
+        try {
+            String raw = preferences(context).getString(KEY_STATE, null);
+            if (raw == null) return "";
+            JSONObject draft = new JSONObject(raw);
+            return workspace.equals(draft.optString("map_path")) ? draft.optString("operation_id") : "";
+        } catch (JSONException | ClassCastException invalid) {
+            // An unreadable journal must neither prevent a backup nor be overwritten by it.
+            return "";
+        }
+    }
+
+    static synchronized void recordArchiveBinding(Context context,
+            com.nextgis.maplib.map.MapContentProviderHelper map, JSONObject local) throws JSONException {
+        String workspace = local.getString("workspace");
+        String operation = operationForArchive(context, workspace);
+        if (operation.isEmpty()) return;
+        JSONObject draft = new JSONObject(preferences(context).getString(KEY_STATE, ""));
+        com.nextgis.maplib.api.ILayer layer = map.getLayerById(draft.optInt("layer_id", Constants.NOT_FOUND));
+        if (!(layer instanceof com.nextgis.maplib.map.VectorLayer)) return;
+        File folder = layer.getPath();
+        String prefix = workspace + File.separator;
+        if (!folder.getAbsolutePath().startsWith(prefix)) return;
+        local.put("draft_layer", folder.getAbsolutePath().substring(prefix.length()));
+        local.put("draft_operation", operation);
+    }
+
+    static int recoveredLayerId(File original, File restored, String relative, int previous)
+            throws IOException {
+        // Table derives every layer ID from its absolute File. A copy has a new workspace.
+        File target = new File(restored, relative);
+        if (relative.isEmpty() || new File(relative).isAbsolute()
+                || (new File(original, relative).hashCode() & 0x7fffffff) != previous
+                || !target.getAbsoluteFile().equals(target.getCanonicalFile())
+                || !target.getCanonicalPath().startsWith(restored.getCanonicalPath() + File.separator)
+                || !target.isDirectory() || !new File(target, "config.json").isFile()) {
+            throw new IOException("Unverified draft layer in recovery copy");
+        }
+        return target.hashCode() & 0x7fffffff;
+    }
+
+    static synchronized void rebindRecovered(Context context, JSONObject local,
+            File restored) throws IOException, JSONException {
+        String source = local.getString("workspace");
+        String operation = local.optString("draft_operation", "");
+        if (!local.has("draft_layer")) return;
+        if (operation.isEmpty() || !operation.equals(operationForArchive(context, source))) return;
+        SharedPreferences store = preferences(context);
+        JSONObject draft = new JSONObject(store.getString(KEY_STATE, ""));
+        File original = new File(source);
+        if (!java.nio.file.Files.notExists(original.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) return;
+        // Resolve the complete set before publishing any changes to the live journal.
+        // Keep the operation, geometry, control bundle, pin and original edit time.
+        draft.put("layer_id", recoveredLayerId(original, restored,
+                local.getString("draft_layer"), draft.getInt("layer_id")));
+        for (String key : new String[]{"form_path", "meta_path"}) {
+            if (!draft.isNull(key)) draft.put(key, recoveredPath(original, restored, draft.getString(key)));
+        }
+        JSONArray photos = draft.optJSONArray("photo_paths");
+        if (photos != null) {
+            for (int i = 0; i < photos.length(); i++) {
+                if (!photos.isNull(i)) photos.put(i, recoveredPath(original, restored, photos.getString(i)));
+            }
+        }
+        draft.put("map_path", restored.getAbsolutePath());
+        if (!store.edit().putString(KEY_STATE, draft.toString()).commit())
+            throw new IOException("Unable to bind the saved form to the recovery copy");
+    }
+
+    static String recoveredPath(File original, File restored, String path) throws IOException {
+        boolean fileUri = path.startsWith("file://");
+        String local = fileUri ? android.net.Uri.parse(path).getPath() : path;
+        String prefix = original.getAbsolutePath() + File.separator;
+        // Camera content URIs and files outside the project belong to their original provider.
+        if (local == null || !local.startsWith(prefix)) return path;
+        File target = new File(restored, local.substring(prefix.length()));
+        if (!target.getAbsoluteFile().equals(target.getCanonicalFile())
+                || !target.getCanonicalPath().startsWith(restored.getCanonicalPath() + File.separator)
+                || !target.isFile()) {
+            throw new IOException("Missing or unsafe draft file in recovery copy");
+        }
+        return fileUri ? android.net.Uri.fromFile(target).toString() : target.getAbsolutePath();
     }
 
     public static boolean hasAnyDraft(Context context) {

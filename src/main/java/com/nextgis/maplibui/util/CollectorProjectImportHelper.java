@@ -57,6 +57,7 @@ public final class CollectorProjectImportHelper {
             return Result.FAILED;
         }
         List<CollectorProjectItem> items = collector.getProjectItems();
+        com.nextgis.maplib.util.FieldTrace.event("project.import","items",items.size());
         if (items.isEmpty()) {
             return Result.NO_SUPPORTED_ITEMS;
         }

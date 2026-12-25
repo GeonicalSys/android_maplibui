@@ -441,6 +441,10 @@ public class VectorLayerSettingsActivity
             final Spinner direction = v.findViewById(R.id.sync_direction);
             final CheckBox enabled = v.findViewById(R.id.sync_enabled);
             enabled.setChecked(0 == (ngwLayer.getSyncType() & Constants.SYNC_NONE));
+            if (ngwLayer.isSyncRequired()) {
+                enabled.setEnabled(false);
+                enabled.setText(R.string.sync_webgis_required);
+            }
 
 
             enabled.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {

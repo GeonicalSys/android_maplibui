@@ -34,6 +34,7 @@ public final class GpxSharePublisher {
     }
 
     public static Uri uriForShare(Context context, File file) {
+        com.nextgis.maplib.util.FieldTrace.event("track.share");
         if (file == null || !file.isFile()) {
             return null;
         }

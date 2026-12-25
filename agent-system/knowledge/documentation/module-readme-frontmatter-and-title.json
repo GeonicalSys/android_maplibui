@@ -21,6 +21,12 @@
       "value": [
         "",
         "# maplibui — GIS UI, layer fill и мобильные проекты",
+        "",
+        "## NextGIS ID sign-in",
+        "",
+        "The shared sign-in screen labels the first field Login (Логин in Russian). In both",
+        "orientations it uses a text keyboard without automatic capitalization or suggestions.",
+        "Username autofill and sign-in with an email address remain available.",
         ""
       ]
     },

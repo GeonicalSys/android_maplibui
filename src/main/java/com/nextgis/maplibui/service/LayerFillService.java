@@ -83,6 +83,7 @@ import com.nextgis.maplib.util.NGException;
 import com.nextgis.maplib.util.NGWUtil;
 import com.nextgis.maplib.util.NetworkUtil;
 import com.nextgis.maplib.util.SyncWorkspaceSession;
+import com.nextgis.maplib.util.MapRuntimeDiagnostics;
 import com.nextgis.maplibui.R;
 import com.nextgis.maplibui.mapui.LocalTMSLayerUI;
 import com.nextgis.maplibui.mapui.NGWVectorLayerUI;
@@ -295,6 +296,8 @@ public class LayerFillService extends Service implements IProgressor {
     private int mLastStartId;
     /** System timeout must leave the collector journal intact so the next app start can resume it. */
     private volatile boolean mPreserveImportJournalOnStop;
+    /** Only used on the main thread, before any task is accepted. */
+    private String mForegroundRefusal;
 
     /**
      * Set in {@link #onCreate}, cleared in {@link #onDestroy} when still this instance — used to enqueue repair
@@ -386,7 +389,8 @@ public class LayerFillService extends Service implements IProgressor {
         if (!anyEnqueued) {
             return false;
         }
-        svc.startForegroundWithSessionAwareNotification();
+        // This instance is already foreground. Re-promoting on every repair can hit the
+        // dataSync quota while the first batch is still draining.
         /* Do not call scheduleDrainIfNeeded(): the drain worker is blocked in finalize await and will
          * re-check mQueue and submit exactly one continuation of drainLoop (see finally after await). */
         return true;
@@ -476,16 +480,20 @@ public class LayerFillService extends Service implements IProgressor {
         if (workspace != null) intent.putExtra(com.nextgis.maplib.util.SyncWorkspaceSession.EXTRA_TOKEN, workspace.getToken())
                 .putExtra(com.nextgis.maplib.util.SyncWorkspaceSession.EXTRA_TICKET, ticket);
         try {
+            MapRuntimeDiagnostics.checkpoint(MapRuntimeDiagnostics.Checkpoint.LAYER_REQUEST);
             ContextCompat.startForegroundService(context, intent);
             return true;
         } catch (RuntimeException e) {
+            String denial = ForegroundFillPolicy.denial(e);
+            if (denial != null) recordRefusal("launch", denial);
             if (workspace != null) workspace.releaseExternal(ticket);
             ProjectOperationCoordinator.Lease pending =
                     PENDING_OPERATION_LEASES.remove(reservation);
             if (pending != null) {
                 pending.close();
             }
-            throw e;
+            if (denial == null) throw e;
+            return false;
         }
     }
 
@@ -933,7 +941,8 @@ public class LayerFillService extends Service implements IProgressor {
             SQLiteDatabase database = DatabaseContext.getDatabaseForLayer(layer, true);
             String changes = layer.getChangeTableName();
             String attachments = layer.getAttachmentsTableName();
-            return (hasLayerTable(database, changes) && FeatureChanges.isRecords(database, changes, null))
+            return layer.hasUnqueuedFieldWork()
+                    || (hasLayerTable(database, changes) && FeatureChanges.isRecords(database, changes, null))
                     || (hasLayerTable(database, attachments) && FeatureAttachments.isChanges(attachments));
         } catch (RuntimeException error) {
             HyperLog.w(Constants.TAG, "Cannot check pending edits before replacing layer remoteId="
@@ -1150,6 +1159,8 @@ public class LayerFillService extends Service implements IProgressor {
 
     @Override
     public void onCreate() {
+        super.onCreate();
+        MapRuntimeDiagnostics.checkpoint(MapRuntimeDiagnostics.Checkpoint.LAYER_CREATE);
         mNotifyManager = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
         int icon = R.drawable.ic_notification_download;
 
@@ -1194,9 +1205,10 @@ public class LayerFillService extends Service implements IProgressor {
             }
         };
 
-        startForegroundWithSessionAwareNotification();
-
-        sActiveInstance = this;
+        // onCreate has no Intent. Retain a refusal until onStartCommand can return the
+        // precise reservation and external ticket to their owning workspace.
+        mForegroundRefusal = promoteOrRefuse();
+        if (mForegroundRefusal == null) sActiveInstance = this;
     }
 
     /**
@@ -1216,10 +1228,16 @@ public class LayerFillService extends Service implements IProgressor {
         }
     }
 
-    private void startForegroundWithSessionAwareNotification() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            applyForegroundNotificationTitleForSession();
+    private String promoteOrRefuse() {
+        applyForegroundNotificationTitleForSession();
+        try {
             startForegroundDataSync();
+            MapRuntimeDiagnostics.checkpoint(MapRuntimeDiagnostics.Checkpoint.LAYER_PROMOTED);
+            return null;
+        } catch (RuntimeException error) {
+            String denial = ForegroundFillPolicy.denial(error);
+            if (denial == null) throw error;
+            return denial;
         }
     }
 
@@ -1227,7 +1245,7 @@ public class LayerFillService extends Service implements IProgressor {
      * Calls {@code startForeground} with the explicit {@code dataSync} type on Q+ (matches the
      * manifest declaration and {@link TileDownloadService}); falls back to the untyped form on O.
      */
-    private void startForegroundDataSync() {
+    protected void startForegroundDataSync() {
         if (mBuilder == null) {
             return;
         }
@@ -1239,20 +1257,43 @@ public class LayerFillService extends Service implements IProgressor {
         }
     }
 
-    /** After progress updates, refresh FGS text when collector batch uses quiet title. */
-    private void refreshForegroundNotificationIfCollectorBatch() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || mBuilder == null) {
-            return;
-        }
+    private static void recordRefusal(String stage, String reason) {
+        MapRuntimeDiagnostics.checkpoint(MapRuntimeDiagnostics.Checkpoint.LAYER_REFUSED);
+        SyncWorkspaceSession.markFailed();
+        SyncWorkspaceSession.observe(null, "fill_" + stage + "_" + reason, -1, null, 0, null);
+        com.nextgis.maplib.util.FieldTrace.event("layers.fill_deferred", "phase", stage, "reason", reason);
+        HyperLog.w(Constants.TAG, "Layer fill deferred by Android stage=" + stage + " reason=" + reason);
+    }
+
+    private int deferDelivery(Intent intent, int startId, String stage) {
+        mPreserveImportJournalOnStop = true;
+        if (sActiveInstance == this) sActiveInstance = null;
+        recordRefusal(stage, mForegroundRefusal);
+        rejectReservation(intent);
         IGISApplication app = (IGISApplication) getApplicationContext();
-        if (app.isLayerFillBatchDeferringHeavyMapReload() && app.hasCollectorImportBatchRegistered()) {
-            applyForegroundNotificationTitleForSession();
-            startForegroundDataSync();
+        app.setLayerFillServiceBusy(false);
+        app.setLayerFillBatchDeferringHeavyMapReload(false);
+        releaseProjectOperationLease();
+        releaseFillWakeLock();
+        stopForeground(true);
+        stopSelf(startId);
+        if (SyncWorkspaceSession.current() == null) {
+            Intent done = new Intent(ACTION_UPDATE).setPackage(getPackageName())
+                    .putExtra(KEY_STATUS, STATUS_STOP).putExtra(KEY_TOTAL, 0)
+                    .putExtra(KEY_COLLECTOR_SESSION_UI_COMPLETE, true)
+                    .putExtra(KEY_SUPPRESS_STOP_TOAST, true);
+            com.nextgis.maplib.util.NgwSyncProgress.publishUi(() -> {
+                sendBroadcast(done);
+                Toast.makeText(this, R.string.layer_fill_android_deferred, Toast.LENGTH_LONG).show();
+            });
         }
+        return START_NOT_STICKY;
     }
 
     @Override
     public void onDestroy() {
+        if (mForegroundRefusal == null && !mPreserveImportJournalOnStop)
+            MapRuntimeDiagnostics.checkpoint(MapRuntimeDiagnostics.Checkpoint.LAYER_DONE);
         HyperLog.v(Constants.TAG, "LayerFillService.onDestroy");
         if (sActiveInstance == this) {
             sActiveInstance = null;
@@ -1285,6 +1326,7 @@ public class LayerFillService extends Service implements IProgressor {
 
     @Override
     public void onTimeout(int startId, int fgsType) {
+        MapRuntimeDiagnostics.checkpoint(MapRuntimeDiagnostics.Checkpoint.LAYER_TIMEOUT);
         HyperLog.w(Constants.TAG, "LayerFillService foreground data-sync timeout startId="
                 + startId + " type=" + fgsType + "; preserving import journal");
         mPreserveImportJournalOnStop = true;
@@ -1311,6 +1353,7 @@ public class LayerFillService extends Service implements IProgressor {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        com.nextgis.maplib.util.FieldTrace.event("layers.fill","op",startId,"restart",intent==null);
         String token = intent == null ? null : intent.getStringExtra(com.nextgis.maplib.util.SyncWorkspaceSession.EXTRA_TOKEN);
         com.nextgis.maplib.util.SyncWorkspaceSession workspace = token == null ? mSyncWorkspace
                 : com.nextgis.maplib.util.SyncWorkspaceSession.resolve(token);
@@ -1366,8 +1409,15 @@ public class LayerFillService extends Service implements IProgressor {
          * including ACTION_SHOW, null intent redelivery, or a race right after stopForeground/stopSelf.
          * Apply intent-specific notification text after we process defer flags in each branch.
          */
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && mBuilder != null) {
-            startForegroundDataSync();
+        if (mForegroundRefusal != null) return deferDelivery(intent, startId, "create");
+        synchronized (mQueueLock) {
+            if (!mDrainRunning) {
+                if (intent != null && intent.getBooleanExtra(KEY_DEFER_MAP_RELOAD_UNTIL_QUEUE_EMPTY, false)) {
+                    ((IGISApplication) getApplicationContext()).setLayerFillBatchDeferringHeavyMapReload(true);
+                }
+                mForegroundRefusal = promoteOrRefuse();
+                if (mForegroundRefusal != null) return deferDelivery(intent, startId, "delivery");
+            }
         }
 
         if (intent != null) {
@@ -1393,7 +1443,6 @@ public class LayerFillService extends Service implements IProgressor {
                             ((IGISApplication) getApplicationContext())
                                     .setLayerFillBatchDeferringHeavyMapReload(true);
                         }
-                        startForegroundWithSessionAwareNotification();
                         if (!enqueueOneTaskFromExtras(intent.getExtras())) {
                             break;
                         }
@@ -1404,7 +1453,6 @@ public class LayerFillService extends Service implements IProgressor {
                             ((IGISApplication) getApplicationContext())
                                     .setLayerFillBatchDeferringHeavyMapReload(true);
                         }
-                        startForegroundWithSessionAwareNotification();
                         ArrayList<Bundle> fillBatch = intent.getParcelableArrayListExtra(KEY_BATCH_EXTRAS);
                         if (fillBatch != null) {
                             for (Bundle b : fillBatch) {
@@ -1418,7 +1466,6 @@ public class LayerFillService extends Service implements IProgressor {
                             ((IGISApplication) getApplicationContext())
                                     .setLayerFillBatchDeferringHeavyMapReload(true);
                         }
-                        startForegroundWithSessionAwareNotification();
                         ArrayList<Bundle> repairBatch = intent.getParcelableArrayListExtra(KEY_REPAIR_BATCH_EXTRAS);
                         if (repairBatch != null) {
                             for (Bundle b : repairBatch) {
@@ -1596,7 +1643,6 @@ public class LayerFillService extends Service implements IProgressor {
 
         mProgressIntent.setPackage(getPackageName());
         sendBroadcast(mProgressIntent);
-        refreshForegroundNotificationIfCollectorBatch();
     }
 
     private void notifyError(String error) {
@@ -2322,6 +2368,11 @@ public class LayerFillService extends Service implements IProgressor {
         }
 
         private boolean handleNgwExecuteError(Exception e, IProgressor progressor, int attempt) {
+            final int code = e instanceof com.nextgis.maplib.util.NgwHttpException
+                    ? ((com.nextgis.maplib.util.NgwHttpException) e).getResponseCode()
+                    : e instanceof com.nextgis.maplib.util.NgwHttpResponseException
+                    ? ((com.nextgis.maplib.util.NgwHttpResponseException) e).getResponseCode() : -1;
+            SyncWorkspaceSession.observe(mLayer, "fill_failed", code, null, attempt, e);
             String context = failureContext(attempt);
             Log.w(Constants.TAG, context + ": " + e.getMessage(), e);
             HyperLog.w(Constants.TAG, ProdLogUtil.withStack(context + ": "
@@ -2376,17 +2427,11 @@ public class LayerFillService extends Service implements IProgressor {
                             JSONObject cfg = parseLayerConfigObject(rawConfig);
                             importedRenderMode = LayerConfigUtil.extractRenderMode(cfg);
                             ngwVectorLayer.applyMobileConfigPreservingAuthoritativeSchema(cfg);
-                            ngwVectorLayer.save();
                             mMobileLayerConfigApplied = true;
-                            String hash = LayerConfigUtil.md5(rawConfig.trim());
-                            ngwVectorLayer.getPreferences().edit()
-                                    .putString(SettingsConstants.KEY_PREF_LAST_CONFIG_HASH, hash)
-                                    .apply();
-                            Log.i(Constants.TAG, LOG_LAYER_CONFIG + " applied+saved OK name="
-                                    + ngwVectorLayer.getName());
-                            HyperLog.d(Constants.TAG, LOG_LAYER_CONFIG + " applied OK " + ngwVectorLayer.getName());
                         } catch (Exception e) {
                             Log.e(Constants.TAG, LOG_LAYER_CONFIG + " fromJSON/save failed: " + e.getMessage(), e);
+                            if (LayerConfigUtil.unwrapLayerConfigJsonText(rawConfig).startsWith("{"))
+                                throw new IOException("Invalid published layer configuration", e);
                             HyperLog.exception(Constants.TAG, e);
                         }
                     } else {
@@ -2398,6 +2443,14 @@ public class LayerFillService extends Service implements IProgressor {
                     applyLayerOriginFromIntent(ngwVectorLayer, importedRenderMode);
                     applyCollectorEditableFromIntent(ngwVectorLayer);
                     applyServerWritePermissionFromIntent(ngwVectorLayer);
+                    if (mMobileLayerConfigApplied) {
+                        if (!ngwVectorLayer.saveVerifiedSyncConfig())
+                            throw new IOException("Cannot persist imported sync settings");
+                        ngwVectorLayer.getPreferences().edit()
+                                .putString(SettingsConstants.KEY_PREF_LAST_CONFIG_HASH,
+                                        LayerConfigUtil.md5(rawConfig.trim()))
+                                .apply();
+                    }
                     return true;
                 } catch (IOException e) {
                     if (!NetworkUtil.isTransientNetworkFailure(e) || attempt >= NGW_FILL_MAX_ATTEMPTS) {
@@ -2451,10 +2504,7 @@ public class LayerFillService extends Service implements IProgressor {
             }
             boolean canWrite = mEnqueueBundle.getBoolean(KEY_SERVER_WRITE_PERMITTED, false);
             ngwVectorLayer.setIsEditable(canWrite);
-            if (!canWrite) {
-                // Keep server-to-device refresh available but never enqueue writes to the server.
-                ngwVectorLayer.setSyncDirection(2);
-            }
+            ngwVectorLayer.applyWritePermission(canWrite);
             try {
                 ngwVectorLayer.save();
             } catch (Exception e) {

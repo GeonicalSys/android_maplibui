@@ -268,6 +268,7 @@ public final class WalkSessionStore {
     }
 
     public static synchronized boolean clear(Context context, String id) {
+        com.nextgis.maplib.util.FieldTrace.event("walk.clear");
         Snapshot session = load(context);
         if (session == null || !session.id.equals(id) || session.isPointActive()
                 || WalkCheckpointWriter.isActive(new File(session.mapPath), session.checkpointOwner)) return false;

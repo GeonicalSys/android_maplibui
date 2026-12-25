@@ -1002,6 +1002,13 @@ public final class CollectorProjectRegistry {
             String district) {
         long now = System.currentTimeMillis();
         File workspaceDir = getProjectWorkspaceDir(context, projectUid, projectRemoteId);
+        // This call creates the requested Web GIS project. Registry updates
+        // for other projects must never re-create a missing source directory.
+        try {
+            FileUtil.createDir(workspaceDir);
+        } catch (RuntimeException unavailable) {
+            return null;
+        }
         String sourceName = TextUtils.isEmpty(name) ? projectUid : name.trim();
         String projectName = existing != null && !TextUtils.isEmpty(existing.getName())
                 ? existing.getName()
@@ -1285,10 +1292,14 @@ public final class CollectorProjectRegistry {
                     if (project != null) {
                         JSONObject projectJson = project.toJSON();
                         File workspaceDir = new File(project.getMapPath());
-                        FileUtil.createDir(workspaceDir);
-                        writeAtomicFile(
-                                new File(workspaceDir, WORKSPACE_INFO_NAME),
-                                projectJson.toString());
+                        // Keep the record for a missing workspace, but do not turn
+                        // it into an empty sender while registering a restored copy.
+                        if (workspaceDir.isDirectory()) {
+                            writeAtomicFile(new File(workspaceDir, WORKSPACE_INFO_NAME), projectJson.toString());
+                        } else if (!java.nio.file.Files.notExists(workspaceDir.toPath(),
+                                java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                            throw new IOException("Project directory is inaccessible");
+                        }
                         array.put(projectJson);
                     }
                 }

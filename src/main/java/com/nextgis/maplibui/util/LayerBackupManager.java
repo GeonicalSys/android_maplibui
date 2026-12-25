@@ -77,6 +77,8 @@ public final class LayerBackupManager {
 
     private static final String SHARE_DIR_NAME = "shared_layer_backups";
     private static final String SHARE_FILE_NAME = "ng-layer-backups.zip";
+    private static final java.util.concurrent.atomic.AtomicBoolean SHARING =
+            new java.util.concurrent.atomic.AtomicBoolean();
     private static final int FORMAT_VERSION = 2;
 
     private LayerBackupManager() {
@@ -376,26 +378,93 @@ public final class LayerBackupManager {
         return deleted && ensureDirectory(root);
     }
 
+    public interface ShareResult {
+        void ready(File archive, Exception failure);
+    }
+
+    public static boolean prepareShare(Context context, ShareResult result) {
+        Context app = context.getApplicationContext();
+        android.os.Handler main = new android.os.Handler(android.os.Looper.getMainLooper());
+        return prepareShare(() -> {
+            com.nextgis.maplib.util.MapRuntimeDiagnostics.checkpoint(
+                    com.nextgis.maplib.util.MapRuntimeDiagnostics.Checkpoint.PREPARE_BACKUP);
+            try { return zipBackupsForShare(app); }
+            finally {
+                com.nextgis.maplib.util.MapRuntimeDiagnostics.checkpoint(
+                        com.nextgis.maplib.util.MapRuntimeDiagnostics.Checkpoint.BACKUP_DONE);
+            }
+        }, action -> {
+            if (!main.post(action)) throw new java.util.concurrent.RejectedExecutionException();
+        }, result);
+    }
+
+    static boolean prepareShare(java.util.concurrent.Callable<File> source,
+                                java.util.concurrent.Executor delivery, ShareResult result) {
+        // A single owner across Activity recreation. Directory traversal and deflate are both I/O.
+        if (!SHARING.compareAndSet(false, true)) return false;
+        Thread worker = new Thread(() -> {
+            File archive = null;
+            Exception error = null;
+            try {
+                archive = source.call();
+            } catch (Exception failure) {
+                error = failure;
+            }
+            File complete = archive;
+            Exception failure = error;
+            try {
+                delivery.execute(() -> {
+                    try { result.ready(complete, failure); }
+                    finally { SHARING.set(false); }
+                });
+            } catch (java.util.concurrent.RejectedExecutionException stopped) {
+                SHARING.set(false);
+            }
+        }, "LayerBackupShare");
+        try {
+            worker.start();
+            return true;
+        } catch (RuntimeException failure) {
+            SHARING.set(false);
+            throw failure;
+        }
+    }
+
     public static File zipBackupsForShare(Context context) throws IOException {
         File root = getBackupRoot(context);
         if (!root.exists() || FileUtil.getDirectorySize(root) == 0L) {
             return null;
         }
 
-        File temp = MapUtil.prepareTempDir(context, SHARE_DIR_NAME, false);
+        File temp = MapUtil.prepareTempDir(context, SHARE_DIR_NAME, true);
         if (temp == null || !ensureDirectory(temp)) {
             throw new IOException("Cannot create temporary backup share directory");
         }
-        File archive = new File(temp, SHARE_FILE_NAME);
-        if (archive.exists() && !archive.delete()) {
-            throw new IOException("Cannot replace old backup share archive");
-        }
+        return writeShareArchive(root, temp);
+    }
 
-        try (ZipOutputStream zos = new ZipOutputStream(
-                new BufferedOutputStream(new FileOutputStream(archive, false)))) {
-            zipDirectoryContents(root, "", zos);
+    static File writeShareArchive(File root, File temp) throws IOException {
+        File archive = new File(temp, SHARE_FILE_NAME);
+        File partial = File.createTempFile("share-", ".partial", temp);
+        try {
+            try (ZipOutputStream zos = new ZipOutputStream(
+                    new BufferedOutputStream(new FileOutputStream(partial, false)))) {
+                File[] files = root.listFiles();
+                if (files == null) throw new IOException("Cannot read layer backup directory");
+                boolean any = false;
+                for (File file : files) {
+                    if (file.getName().endsWith(".partial")) continue;
+                    zipFileOrDirectory(file, file.getName(), zos);
+                    any = true;
+                }
+                if (!any) return null;
+            }
+            java.nio.file.Files.move(partial.toPath(), archive.toPath(),
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            return archive;
+        } finally {
+            java.nio.file.Files.deleteIfExists(partial.toPath());
         }
-        return archive;
     }
 
     private static Set<Long> normalizeFeatureIds(Collection<Long> featureIds) {

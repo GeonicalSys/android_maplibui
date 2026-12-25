@@ -106,7 +106,7 @@
 
             android:ems="10"
             android:hint="@string/ngid_login_hint"
-            android:inputType="textEmailAddress|textNoSuggestions" />
+            android:inputType="text|textNoSuggestions" />
     </com.google.android.material.textfield.TextInputLayout>
 
     <com.google.android.material.textfield.TextInputLayout

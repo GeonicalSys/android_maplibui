@@ -85,6 +85,8 @@ final class NGIDLoginDiagnostics {
         }
         private long elapsed(long begin) { return Math.max(0,clock.millis()-begin); }
         private void emit(String stage,int number,String event,long elapsed,int status,String category) {
+            com.nextgis.maplib.util.FieldTrace.event("login.stage","op",System.identityHashCode(this),"phase",stage,"request",number,"state",event,
+                    "duration",elapsed,"status",status,"result",category);
             String line="NGID_LOGIN attempt="+id+" stage="+stage+" request="+number+" event="+event
                     +" host="+host+" elapsed_ms="+elapsed+" http_status="+(status>=100&&status<=599?status:"unknown")
                     +" category="+category;

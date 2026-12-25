@@ -148,6 +148,7 @@ public final class ProjectScriptFormController {
         } catch (Exception error) { failed(error, false); }
     }
     private void schedule(String event, String changedField) {
+        com.nextgis.maplib.util.FieldTrace.event("script.schedule","trigger",event,"closed",closed);
         if (!alive() || saving.getAsBoolean()) return;
         int ticket = generation.incrementAndGet();
         if (pending != null) main.removeCallbacks(pending);
@@ -159,6 +160,7 @@ public final class ProjectScriptFormController {
                 if (closed || generation.get() != ticket) return;
                 try {
                     List<Message> messages = runHooks(event, changedField, values, id);
+                    com.nextgis.maplib.util.FieldTrace.event("script.result","op",ticket,"messages",messages.size(),"stale",generation.get()!=ticket);
                     main.post(() -> {
                         if (alive() && !saving.getAsBoolean() && generation.get() == ticket)
                             show(messages, false, null);
@@ -172,6 +174,7 @@ public final class ProjectScriptFormController {
     }
     /** Runs on the existing Save worker, before required validation and before any write transaction. */
     public boolean beforeSave(ContentValues values, long id) {
+        com.nextgis.maplib.util.FieldTrace.event("script.before_save","configured",!pinnedReference.isEmpty());
         generation.incrementAndGet();
         if (pinnedReference.isEmpty()) return true;
         try {
@@ -180,6 +183,7 @@ public final class ProjectScriptFormController {
         } catch (Exception error) {
             Log.w("ProjectScripts", "Before-save script failed", error);
             boolean blocking = reference == null || reference.failClosed;
+            com.nextgis.maplib.util.FieldTrace.event("error.script","blocking",blocking,"type",error.getClass().getName());
             List<Message> messages = new ArrayList<>();
             messages.add(new Message("unavailable", activity.getString(blocking
                     ? R.string.project_scripts_unavailable_block : R.string.project_scripts_unavailable), blocking));

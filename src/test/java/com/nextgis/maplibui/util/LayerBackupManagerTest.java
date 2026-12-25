@@ -23,6 +23,55 @@ public class LayerBackupManagerTest {
     @Rule
     public TemporaryFolder temporaryFolder = new TemporaryFolder();
 
+    @Test public void shareDoesNotBlockTheOwnerOrScheduleADuplicateArchive() throws Exception {
+        Thread caller = Thread.currentThread();
+        var steps = new java.util.concurrent.LinkedBlockingQueue<Runnable>();
+        var worker = new java.util.concurrent.atomic.AtomicReference<Thread>();
+        var returned = new java.util.concurrent.atomic.AtomicReference<File>();
+        var error = new java.util.concurrent.atomic.AtomicReference<Exception>();
+        File original = temporaryFolder.newFile("source.zip");
+        assertTrue(LayerBackupManager.prepareShare(() -> {
+            worker.set(Thread.currentThread());
+            return original;
+        }, steps::add, (file, failure) -> { returned.set(file); error.set(failure); }));
+        Runnable first = steps.poll(5, java.util.concurrent.TimeUnit.SECONDS);
+        org.junit.Assert.assertNotNull(first);
+        org.junit.Assert.assertNotSame(worker.get(), caller);
+        org.junit.Assert.assertNull(returned.get());
+        assertFalse(LayerBackupManager.prepareShare(() -> original, steps::add, (file, failure) -> {}));
+        first.run();
+        org.junit.Assert.assertSame(original, returned.get());
+        org.junit.Assert.assertNull(error.get());
+        IOException disk = new IOException("full");
+        assertTrue(LayerBackupManager.prepareShare(() -> { throw disk; }, steps::add,
+                (file, failure) -> { returned.set(file); error.set(failure); }));
+        steps.poll(5, java.util.concurrent.TimeUnit.SECONDS).run();
+        org.junit.Assert.assertSame(disk, error.get());
+        org.junit.Assert.assertNull(returned.get());
+    }
+
+    @Test public void shareExcludesIncompleteBackupsAndDoesNotReplaceReadyZipOnFailure() throws Exception {
+        File root = temporaryFolder.newFolder("snapshots");
+        File temp = temporaryFolder.newFolder("out");
+        File nested = writeZip(root, "point.zip", 80);
+        writeZip(root, "unsealed.partial", 11);
+        File zip = LayerBackupManager.writeShareArchive(root, temp);
+        byte[] original = java.nio.file.Files.readAllBytes(zip.toPath());
+        try (ZipFile z = new ZipFile(zip)) {
+            assertEquals(1, z.size());
+            try (var stream = z.getInputStream(z.getEntry(nested.getName()))) {
+                org.junit.Assert.assertArrayEquals(java.nio.file.Files.readAllBytes(nested.toPath()), stream.readAllBytes());
+            }
+        }
+        try {
+            LayerBackupManager.writeShareArchive(nested, temp);
+            org.junit.Assert.fail("Not a readable directory");
+        } catch (IOException expected) { }
+        org.junit.Assert.assertArrayEquals(original, java.nio.file.Files.readAllBytes(zip.toPath()));
+        assertEquals(1, temp.listFiles().length);
+        assertTrue(nested.isFile());
+    }
+
     @Test
     public void backupFeatures_rejectsInvalidLayer() {
         LayerBackupManager.BackupResult result = LayerBackupManager.backupFeatures(

@@ -14,6 +14,7 @@ import com.nextgis.maplib.api.ILayer;
 import com.nextgis.maplib.map.*;
 import com.nextgis.maplib.util.*;
 import com.nextgis.maplibui.util.CollectorProjectRegistry;
+import com.nextgis.maplibui.util.LocalChangesRepository;
 import com.nextgis.maplibui.util.ProjectOperationCoordinator;
 import java.io.File;
 import java.nio.charset.StandardCharsets;
@@ -26,6 +27,7 @@ import java.util.concurrent.TimeUnit;
 /** Durable, push-only delivery. Account full-sync schedules and completion clocks are independent. */
 public final class LocalChangesWorker extends Worker {
     private static final String PATH = "local_changes_map";
+    private static final String CAPTURE = "protect_upgrade_queue_230";
     private static final String TAG = "local-changes-upload";
     private static final Set<String> PENDING = ConcurrentHashMap.newKeySet();
     private static final Handler HANDLER = new Handler(Looper.getMainLooper());
@@ -36,9 +38,24 @@ public final class LocalChangesWorker extends Worker {
         if (map != null) schedule(context, map.getPath());
     }
     public static void scheduleAll(Context context) {
-        for (CollectorProjectRegistry.ProjectInfo project : CollectorProjectRegistry.listProjects(context))
+        for (CollectorProjectRegistry.ProjectInfo project : CollectorProjectRegistry.listProjects(context)) {
+            captureBeforeNetwork(context, new File(project.getMapPath()));
             schedule(context, new File(project.getMapPath()));
-        schedule(context, ((IGISApplication) context.getApplicationContext()).getMap());
+        }
+        MapBase active = ((IGISApplication) context.getApplicationContext()).getMap();
+        if (active != null) captureBeforeNetwork(context,active.getPath());
+        schedule(context,active);
+    }
+    private static void captureBeforeNetwork(Context context, File directory) {
+        try {
+            if (!directory.isDirectory()) return;
+            String path = directory.getCanonicalPath();
+            Data data = new Data.Builder().putString(PATH,path).putBoolean(CAPTURE,true).build();
+            WorkManager.getInstance(context).enqueueUniqueWork(TAG + "-capture-"
+                            + UUID.nameUUIDFromBytes(path.getBytes(StandardCharsets.UTF_8)), ExistingWorkPolicy.KEEP,
+                    new OneTimeWorkRequest.Builder(LocalChangesWorker.class).setInputData(data).addTag(TAG)
+                            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS).build());
+        } catch (Exception error) { HyperLog.w(Constants.TAG,"Queue protection deferred",error); }
     }
     /** UI requests use a trusted registry identity, never a caller-supplied filesystem path. */
     public static boolean requestProject(Context context,String uid) {
@@ -75,7 +92,8 @@ public final class LocalChangesWorker extends Worker {
     }
 
     @NonNull @Override public Result doWork() {
-        return uploadProject(getApplicationContext(), getInputData().getString(PATH)) ? Result.success() : Result.retry();
+        return uploadProject(getApplicationContext(), getInputData().getString(PATH),getInputData().getBoolean(CAPTURE,false))
+                ? Result.success() : Result.retry();
     }
 
     public static boolean outboundEnabled(NGWVectorLayer layer) {
@@ -93,34 +111,73 @@ public final class LocalChangesWorker extends Worker {
         return accounts;
     }
     public static boolean hasPending(LayerGroup group, String account) {
+        return hasPending(group, account, false);
+    }
+    private static boolean hasPending(LayerGroup group, String account, boolean readyOnly) {
         for (int i = 0; i < group.getLayerCount(); i++) {
             ILayer layer = group.getLayer(i);
-            if (layer instanceof LayerGroup && hasPending((LayerGroup) layer, account)) return true;
+            if (layer instanceof LayerGroup && hasPending((LayerGroup) layer, account, readyOnly)) return true;
             if (layer instanceof NGWVectorLayer) {
                 NGWVectorLayer vector = (NGWVectorLayer) layer;
-                if (outboundEnabled(vector) && (account == null || account.equals(vector.getAccountName()))
-                        && FeatureChanges.getChangeCount(DatabaseContext.getDatabaseForLayer(vector, false),
-                        vector.getChangeTableName()) > 0) return true;
+                if (account != null && !account.equals(vector.getAccountName())) continue;
+                // Eligibility controls sending, never proof of delivery. Disabled
+                // layers and saved creations outside the queue still need attention.
+                if (!readyOnly ? vector.isChanges() : vector.hasUnqueuedFieldWork() || FeatureChanges.getChangeCount(
+                        DatabaseContext.getDatabaseForLayer(vector, false),vector.getChangeTableName()) > 0)
+                    return true;
             }
         }
         return false;
     }
 
     public static boolean uploadProject(Context context, String path) {
-        if (path == null) return true;
-        if (!new NetworkUtil(context).isNetworkAvailable()) return false;
+        return uploadProject(context,path,false);
+    }
+    public interface AttemptOwner {
+        UploadTally startUploadAttempt();
+    }
+
+    public static class UploadTally extends ProjectSyncState.Tally {
+        public void layerResult(SyncResult part) { }
+        public void finishUpload(boolean complete, boolean interrupted) { }
+    }
+
+    private static boolean uploadProject(Context context, String path, boolean captureOnly) {
+        if (captureOnly) return deliver(context, path, true, new UploadTally());
+        Context app = context.getApplicationContext();
+        UploadTally tally = app instanceof AttemptOwner
+                ? ((AttemptOwner) app).startUploadAttempt() : new UploadTally();
+        boolean complete = false;
+        try {
+            complete = deliver(context, path, false, tally);
+            return complete;
+        } finally {
+            tally.finishUpload(complete, Thread.currentThread().isInterrupted());
+        }
+    }
+
+    private static boolean deliver(Context context, String path, boolean captureOnly, UploadTally tally) {
+        if (path == null) return false;
+        if (!captureOnly && !new NetworkUtil(context).isNetworkAvailable()) {
+            tally.observe(null,"offline",0,null,0,null);
+            return false;
+        }
         ProjectOperationCoordinator.Lease lease = ProjectOperationCoordinator.tryBegin(context, ProjectOperationCoordinator.Kind.DATA_SYNC);
         if (lease == null) return false;
         MapContentProviderHelper map = null;
         SyncWorkspaceSession session = null;
+        boolean delivered = false;
+        String uid = null;
         boolean background = false, interrupted = false;
         try {
             File directory = new File(path).getCanonicalFile();
             if(ProjectRecoveryGuard.isDeliveryBlocked(directory))return true;
             File mapFile = null;
             for (CollectorProjectRegistry.ProjectInfo project : CollectorProjectRegistry.listProjects(context))
-                if (directory.equals(new File(project.getMapPath()).getCanonicalFile()))
+                if (directory.equals(new File(project.getMapPath()).getCanonicalFile())) {
                     mapFile = new File(directory, project.getMapName() + Constants.MAP_EXT);
+                    uid = project.getProjectUid();
+                }
             IGISApplication app = (IGISApplication) context.getApplicationContext();
             MapBase active = app.getMap();
             background = active == null || !directory.equals(active.getPath().getCanonicalFile());
@@ -128,36 +185,83 @@ public final class LocalChangesWorker extends Worker {
             ProjectOperationCoordinator.requireScopedSyncDependents();
             map = background ? new MapDrawable(Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888),
                     context, mapFile, app.getLayerFactory(), false) : (MapContentProviderHelper) active;
-            session = new SyncWorkspaceSession(map);
+            session = new SyncWorkspaceSession(map, uid, NgwSyncIo.captureGeneration(), tally);
             try (SyncWorkspaceSession.Scope ignored = session.enter()) {
                 if (background && !map.load()) return false;
-                boolean complete = push(map);
+                if (ProjectRecoveryGuard.isHeld(directory)) {
+                    // Resolve the registered sender before preparing any recovered rows.
+                    // The surviving copy must prove its local origin before taking over.
+                    if (captureOnly) return true;
+                    if (!LocalChangesRepository.recoverConfirmedCopy(context, uid, map)) {
+                        tally.observe(map, "review_required", -1, null, 0, null);
+                        return false;
+                    }
+                }
+                boolean complete = push(map,captureOnly,tally);
                 interrupted |= awaitChildren(session, lease);
-                return complete && !session.hasFailed() && !session.isCancelled() && !interrupted && !hasPending(map, null);
+                boolean drained = complete && !session.hasFailed() && !session.isCancelled() && !interrupted
+                        && !tally.hasReview() && (captureOnly || !hasPending(map, null, true));
+                // A draft may defer its family until the next save. Avoid a busy retry
+                // loop while still reporting incomplete delivery to the employee.
+                delivered = drained && !captureOnly && !hasPending(map, null);
+                return drained;
             }
         } catch (Exception error) {
             HyperLog.w(Constants.TAG, "Local changes upload deferred; edits retained", error);
             return false;
         } finally {
             try {
-                if (session != null) { interrupted |= awaitChildren(session, lease); session.close(); }
+                if (session != null) {
+                    interrupted |= awaitChildren(session, lease);
+                    boolean cancelled = interrupted || session.isCancelled();
+                    session.close();
+                    if (!captureOnly && uid != null) {
+                        ProjectSyncState.Outcome outcome = cancelled ? ProjectSyncState.Outcome.CANCELLED
+                                : delivered ? ProjectSyncState.Outcome.UPLOADED : ProjectSyncState.Outcome.PARTIAL;
+                        if (!tally.save(context, path, uid, outcome))
+                            HyperLog.w(Constants.TAG, "Upload summary unavailable");
+                    }
+                }
                 if (background && map != null) map.closeSyncWorkspace();
             } finally { lease.close(); if (interrupted) Thread.currentThread().interrupt(); }
         }
     }
-    private static boolean push(LayerGroup group) {
+    private static boolean push(LayerGroup group, boolean captureOnly, UploadTally tally) {
         boolean complete = true;
         for (int i = 0; i < group.getLayerCount(); i++) {
             ILayer layer = group.getLayer(i);
-            if (layer instanceof LayerGroup) complete &= push((LayerGroup) layer);
+            if (layer instanceof LayerGroup) complete &= push((LayerGroup) layer,captureOnly,tally);
             else if (layer instanceof NGWVectorLayer) {
                 NGWVectorLayer vector = (NGWVectorLayer) layer;
-                vector.cleanupAcknowledgedUploads();
-                if (!outboundEnabled(vector) || FeatureChanges.getChangeCount(
-                        DatabaseContext.getDatabaseForLayer(vector, false), vector.getChangeTableName()) == 0) continue;
                 SyncResult result = new SyncResult();
-                boolean sent = vector.sendLocalChanges(result);
-                complete &= sent && !result.hasError();
+                try {
+                    if (captureOnly) {
+                        complete &= vector.prepareLegacyUploads();
+                        continue;
+                    }
+                    vector.cleanupAcknowledgedUploads();
+                    if (!vector.prepareImmediateUpload(result)) {
+                        complete = false;
+                        continue;
+                    }
+                    if (FeatureChanges.getChangeCount(DatabaseContext.getDatabaseForLayer(vector, false),
+                            vector.getChangeTableName()) == 0) {
+                        complete &= !result.hasError();
+                        continue;
+                    }
+                    if (!outboundEnabled(vector)) {
+                        complete = false;
+                        continue;
+                    }
+                    boolean sent = vector.sendLocalChanges(result);
+                    complete &= sent && !result.hasError();
+                } catch (RuntimeException unavailable) {
+                    HyperLog.w(Constants.TAG,"Layer delivery deferred, queue retained",unavailable);
+                    complete = false;
+                    tally.observe(layer,"upload_incomplete",0,null,0,unavailable);
+                } finally {
+                    if (!captureOnly) tally.layerResult(result);
+                }
             }
         }
         return complete;

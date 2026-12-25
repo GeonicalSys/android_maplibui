@@ -43,7 +43,6 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -59,7 +58,7 @@ public class RadioGroup extends android.widget.RadioGroup implements IFormContro
 {
     protected String              mFieldName;
     protected boolean             mIsShowLast;
-    protected Map<String, String> mAliasValueMap;
+    private String unlistedValue;
 
     public RadioGroup(Context context) {
         super(context);
@@ -85,7 +84,9 @@ public class RadioGroup extends android.widget.RadioGroup implements IFormContro
         setEnabled(isEnabled);
 
         String lastValue = null;
-        if (ControlHelper.hasKey(savedState, mFieldName))
+        boolean restored = ControlHelper.hasKey(savedState, mFieldName);
+        boolean newField = !restored && featureCursor == null;
+        if (restored)
             lastValue = savedState.getString(ControlHelper.getSavedStateKey(mFieldName));
         else if (null != featureCursor) { // feature exists
             int column = getColumnIndexSafely(featureCursor, mFieldName); //featureCursor.getColumnIndex(mFieldName);
@@ -96,36 +97,43 @@ public class RadioGroup extends android.widget.RadioGroup implements IFormContro
 
         JSONArray values = attributes.getJSONArray(JSON_VALUES_KEY);
         int position = Constants.NOT_FOUND;
-        mAliasValueMap = new HashMap<>();
+        int defaultPosition = Constants.NOT_FOUND;
 
         for (int j = 0; j < values.length(); j++) {
             JSONObject keyValue = values.getJSONObject(j);
             String value = keyValue.getString(JSON_VALUE_NAME_KEY);
             String value_alias = keyValue.getString(JSON_VALUE_ALIAS_KEY);
 
-            if (lastValue == null && keyValue.has(JSON_DEFAULT_KEY) && keyValue.getBoolean(JSON_DEFAULT_KEY)) {
-                position = j;
+            if (newField && keyValue.optBoolean(JSON_DEFAULT_KEY)) {
+                defaultPosition = j;
             }
 
             if (lastValue != null && lastValue.equals(value)) { // if modify data
                 position = j;
             }
 
-            mAliasValueMap.put(value_alias, value);
             AppCompatRadioButton radioButton = new AppCompatRadioButton(getContext());
+            radioButton.setTag(value);
             radioButton.setText(value_alias);
             radioButton.setEnabled(isEnabled);
             addView(radioButton);
         }
 
-        if (getChildAt(position) != null)
+        // A saved code can outlive the dictionary. Preserve it until an explicit choice.
+        unlistedValue = !newField && position == Constants.NOT_FOUND ? lastValue : null;
+        if (position == Constants.NOT_FOUND) position = defaultPosition;
+        if (position != Constants.NOT_FOUND)
             check(getChildAt(position).getId());
+        setOnCheckedChangeListener((group, checkedId) -> {
+            if (checkedId != NO_ID) unlistedValue = null;
+        });
         setOrientation(RadioGroup.VERTICAL);
     }
 
     @Override
     public void saveLastValue(SharedPreferences preferences) {
-        preferences.edit().putString(mFieldName, (String) getValue()).apply();
+        if (unlistedValue == null)
+            preferences.edit().putString(mFieldName, (String) getValue()).apply();
     }
 
     @Override
@@ -151,9 +159,9 @@ public class RadioGroup extends android.widget.RadioGroup implements IFormContro
     @Override
     public Object getValue()
     {
-        RadioButton radioButton = findViewById(getCheckedRadioButtonId());
-        String value_alias = (String) radioButton.getText();
-        return mAliasValueMap.get(value_alias);
+        int checked = getCheckedRadioButtonId();
+        RadioButton button = checked == NO_ID ? null : findViewById(checked);
+        return button == null ? unlistedValue : button.getTag();
     }
 
     @Override
