@@ -204,6 +204,9 @@ public final class ProjectArchiveManager {
                 verify(temporary,project.getProjectUid(),db.getVersion(),Long.MAX_VALUE);checkAccounts(context,source);
                 JSONObject local = new JSONObject().put("uid", project.getProjectUid())
                         .put("workspace", map.getPath().getCanonicalPath()).put("name", project.getName());
+                // Drafts are private to this installation. Never let an imported ZIP
+                // claim a form that was started after this particular backup.
+                FeatureFormDraftStore.recordArchiveBinding(context, map, local);
                 if (!context.getSharedPreferences(LOCAL_ARCHIVES, Context.MODE_PRIVATE).edit()
                         .putString(hash(temporary), local.toString()).commit())
                     throw new IOException("Could not record archive ownership");
@@ -404,8 +407,13 @@ public final class ProjectArchiveManager {
                 throw new IOException("Archive changed during restore");
             ProjectRecoveryGuard.mark(workspace,origin);
             checkAccounts(context,manifest.getJSONObject("source"));checkCancelled();
-            return CollectorProjectRegistry.registerRecoveredProject(context,workspace,name,
-                    manifest.getJSONObject("source").getString("map_name"),lease);
+            CollectorProjectRegistry.ProjectInfo restored = CollectorProjectRegistry.registerRecoveredProject(
+                    context, workspace, name, manifest.getJSONObject("source").getString("map_name"), lease);
+            if (sourceMissingHere(context, origin)) {
+                JSONObject receipt = localReceipt(context, origin.getString("archive_sha256"));
+                FeatureFormDraftStore.rebindRecovered(context, receipt, new File(restored.getMapPath()));
+            }
+            return restored;
         } finally {
             lease.close();if(stage.exists())UnderlayFiles.deleteChildTree(projects,stage);
         }

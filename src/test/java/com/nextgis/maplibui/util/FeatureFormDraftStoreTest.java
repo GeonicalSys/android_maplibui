@@ -13,6 +13,43 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 
 public class FeatureFormDraftStoreTest {
+    @org.junit.Rule public org.junit.rules.TemporaryFolder folder = new org.junit.rules.TemporaryFolder();
+
+    @Test public void restoredLayerUsesTheNewWorkspaceAndRequiresTheExactOldLayer() throws Exception {
+        java.io.File src = new java.io.File(folder.getRoot().getCanonicalFile(), "gone");
+        java.io.File dst = folder.newFolder("recovered").getCanonicalFile();
+        java.io.File layer = folder.newFolder("recovered", "points").getCanonicalFile();
+        folder.newFile("recovered/points/config.json");
+        int old = new java.io.File(src, "points").hashCode() & 0x7fffffff;
+        assertEquals(layer.hashCode() & 0x7fffffff,
+                FeatureFormDraftStore.recoveredLayerId(src, dst, "points", old));
+        for (String bad : new String[]{"other", "../recovered/points", "points"}) {
+            int id = new java.io.File(src, bad).hashCode() & 0x7fffffff;
+            try {
+                FeatureFormDraftStore.recoveredLayerId(src, dst, bad, bad.equals("points") ? id ^ 1 : id);
+                org.junit.Assert.fail("Missing, escaped or different draft layer accepted");
+            } catch (java.io.IOException expected) { }
+        }
+    }
+
+    @Test public void recoveryRebasesOnlyExistingFilesWithinTheExactSource() throws Exception {
+        java.io.File root = folder.getRoot().getCanonicalFile();
+        java.io.File source = new java.io.File(root, "old");
+        java.io.File destination = folder.newFolder("copy").getCanonicalFile();
+        java.io.File form = folder.newFile("copy/form.json").getCanonicalFile();
+        String old = new java.io.File(source, "form.json").getPath();
+        assertEquals(form.getPath(), FeatureFormDraftStore.recoveredPath(source, destination, old));
+        for (String kept : new String[]{"content://media/photo/123", old.replace("old", "old-other")}) {
+            assertEquals(kept, FeatureFormDraftStore.recoveredPath(source, destination, kept));
+        }
+        for (String bad : new String[]{"missing", "../copy/form.json", "../outside"}) {
+            try {
+                FeatureFormDraftStore.recoveredPath(source, destination, new java.io.File(source, bad).getPath());
+                org.junit.Assert.fail("Missing or escaped file accepted");
+            } catch (java.io.IOException expected) { }
+        }
+    }
+
     @Test
     public void roundTripPreservesCrashRecoveryIdentityAndPayload() throws Exception {
         FeatureFormDraftStore.Snapshot source = new FeatureFormDraftStore.Snapshot();
